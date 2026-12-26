@@ -5,6 +5,7 @@ members = [
     "crates/ferrum-tensor",
     "crates/ferrum-cuda",
     "crates/ferrum-model",
+    "crates/ferrum-kv",
     "crates/ferrum-engine",
     "crates/ferrum-server",
     "crates/ferrum-cli",
@@ -39,6 +40,7 @@ ferrum-core = { path = "crates/ferrum-core" }
 ferrum-tensor = { path = "crates/ferrum-tensor" }
 ferrum-cuda = { path = "crates/ferrum-cuda" }
 ferrum-model = { path = "crates/ferrum-model" }
+ferrum-kv = { path = "crates/ferrum-kv" }
 ferrum-engine = { path = "crates/ferrum-engine" }
 ferrum-server = { path = "crates/ferrum-server" }
 

@@ -1,0 +1,19 @@
+[package]
+name = "ferrum-kv"
+description = "Paged KV cache memory math, block pool allocator, logical-to-physical block tables, generation IDs, reference counting, event-safe reclamation, copy-on-write, and tenant-scoped prefix cache for FERRUM."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ferrum-core.workspace = true
+serde.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

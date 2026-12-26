@@ -596,10 +596,21 @@ version = "0.1.0"
 dependencies = [
  "ferrum-core",
  "ferrum-cuda",
+ "ferrum-kv",
  "ferrum-model",
  "ferrum-tensor",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ferrum-kv"
+version = "0.1.0"
+dependencies = [
+ "ferrum-core",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -622,6 +633,7 @@ dependencies = [
  "axum",
  "ferrum-core",
  "ferrum-engine",
+ "ferrum-kv",
  "ferrum-model",
  "futures-util",
  "reqwest",
