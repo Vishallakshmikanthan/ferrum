@@ -2,7 +2,7 @@
 
 A research-grade local LLM inference runtime built from first principles in **Rust** (host control plane, safety, scheduling, serving) and **CUDA C++** (custom GPU kernels), with **Python** used strictly as a differential test oracle and optional client.
 
-> **Current Maturity**: Phases **P00 (Environment)**, **P01 (Tensor & CPU Reference)**, **P02 (CUDA Execution Layer)**, **P03 (Real Transformer Inference)**, **P04 (Usable Developer Product)**, **P05 (Paged KV Cache & Prefix Reuse)**, and **P06 (Continuous Batching & Scheduling)** are implemented and verified on RTX 5070 (`sm_120`), awaiting P06 gate review. FERRUM serves concurrent multi-tenant OpenAI-compatible HTTP/SSE clients on local `Qwen/Qwen2.5-0.5B-Instruct` (`BF16`) with ragged batched paged attention, chunked prefill, fair tenant round-robin queueing, and Automatic Prefix Caching — achieving **`433.4 out/s`** on a 16-request heterogeneous trace (**`3.88x`** vs Sequential, **`1.74x`** vs StaticBatch, **`14.21x`** lower `TTFT p95`, **`15.50x`** higher SLO goodput), **`637.3 out/s`** at `C = 8` live HTTP/SSE concurrency (**`5.74x`** scaling, `0.0%` errors), **`0` KV leaks**, and **`0` `compute-sanitizer` memcheck/racecheck findings**.
+> **Current Maturity**: Phases **P00 (Environment)** through **P07 (Hardware-Aware Optimization)** are implemented and verified on RTX 5070 (`sm_120`), awaiting P07 gate review. FERRUM serves concurrent multi-tenant OpenAI-compatible HTTP/SSE clients on local `Qwen/Qwen2.5-0.5B-Instruct` (`BF16`) with vertical kernel fusion, warp-cooperative Split-K FlashDecoding, `cuBLASLt` autotuning, fixed-bucket `[1, 2, 4, 8]` decode CUDA Graphs, continuous batching, chunked prefill, and Automatic Prefix Caching — achieving **`191.1 tok/s`** standalone `B = 1` decode (**`1.82x`** vs P06, **`3.23x`** at `ctx = 1024`, **`4.93x`** vs HuggingFace Transformers eager), **`1,024.3 tok/s`** at `B = 8` (**`max_logit_diff = 0.0`** graph vs eager, **`147x`** lower host dispatch on `nsys`), **`604.1 out/s`** on the 16-request heterogeneous scheduling trace (**`5.40x`** vs P06 Sequential, `TTFT p95 = 71.4 ms`, `100%` SLO), **`895.2 out/s`** at `C = 8` live HTTP/SSE (`201.9 out/s` / `4.91 ms` TPOT at `C = 1`, `0.0%` errors), **`0` KV leaks**, and **`0` `compute-sanitizer` memcheck/racecheck findings**.
 
 ## Feature Matrix (Honest Status)
 
@@ -25,31 +25,36 @@ A research-grade local LLM inference runtime built from first principles in **Ru
 | **P05** | Tenant-scoped Automatic Prefix Caching (`PagedKvManager`, `X-Ferrum-Tenant`), exact collision check, LRU eviction, Prometheus KV/prefix metrics | **Implemented & Verified** | Exact `(rev, adapter, dtype, tok_cfg_hash, tenant_id, tokens)` keys, `0` cross-tenant reuse, `1.42x` prefill / `1.41x` TTFT speedup on real `Qwen2.5-0.5B-Instruct` (`86%` shared prefix), `26.5 GB/s` pinned PCIe DMA measured vs GPU recompute (CPU offload deferred in ADR 0006). |
 | **P06** | Ragged batched paged CUDA kernels (`paged_kv_write_ragged`, `paged_gqa_attention_ragged`, `gather_rows`) + CPU/CUDA `BatchedPagedRunner` | **Implemented & Verified** | Packs mixed prefill chunks + decode tokens into `[T_batch, hidden]`, skips LM head on intermediate chunks, **0 `compute-sanitizer` memcheck/racecheck findings** across `6/6` passes, `16/16` (`100%`) FP32 greedy parity across all scheduling modes. |
 | **P06** | Iteration-level continuous batching, chunked prefill, fair multi-tenant queueing, starvation aging, cancellation & backpressure (`ferrum-scheduler` + `ferrum-server`) | **Implemented & Verified** | `#![forbid(unsafe_code)]`; strict `Queued -> Prefill -> Decode -> Finished/Cancelled/Failed` state machine, bounded token & KV budgets, `--max-active` / `--max-batch-tokens` / `--prefill-chunk-size`, 8 `ferrum_scheduler_*` Prometheus metrics, **`3.88x`** trace throughput & **`15.50x`** SLO goodput vs Sequential, **`637.3 out/s`** at `C = 8` live SSE (`5.74x` scaling, `0` KV leaks). |
-| P07 | Hardware-aware optimization (Nsight Compute, split-K FlashDecoding, kernel fusion, decode CUDA Graphs) | Planned | Next milestone after P06 gate review. |
-| P08–P10 | Quantization (INT8/INT4), speculative decoding, experimental CUDA Rust, distributed research | Planned | Research extensions. |
+| **P07** | NVTX3 profiling, Roofline analysis, kernel fusion, warp-coop Split-K FlashDecoding, tiled GEMM & `cuBLASLt` autotuning, decode CUDA Graphs (`[1,2,4,8]`), external PyTorch comparison | **Implemented & Verified** | `317.73 GB/s` empirical DRAM BW; `nsys 2026.5.2` live trace (`147x` host dispatch reduction via `cuGraphLaunch`); `9.57x` paged Split-K (`B=1, T=2048`); `191.1 tok/s` (`B=1`) & `1,024.3 tok/s` (`B=8`, `max_logit_diff=0.0`); live `ferrum serve` `201.9 -> 895.2 out/s` (`C=1..8`, `0` KV leaks); **0 `compute-sanitizer` findings**; `ncu` (`ERR_NVGPUCTRPERM`) & `triton` (Windows Py3.13) honestly marked **BLOCKED**. |
+| P08–P10 | Quantization (INT8/INT4), speculative decoding, experimental CUDA Rust, distributed research | Planned | Next milestone (P08) after P07 gate review. |
 | P11 | Release hardening, benchmark report, threat model, interview guide | Planned | Mandatory before public release. |
 
-## Quick Start (Available Commands in P00–P06)
+## Quick Start (Available Commands in P00–P07)
 
 ```powershell
-# 1. Run all CPU checks (format, lint, unit + property + synthetic Qwen2 + continuous batching + HTTP/SSE + CLI + PyTorch fixture tests)
+# 1. Run all CPU checks (format, lint, 93 CPU tests)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 
-# 2. Run live RTX 5070 CUDA kernel, ragged paged attention, cuBLAS GemmEx, GPU Qwen2, scheduler, server, and CLI tests
+# 2. Run live RTX 5070 CUDA checks (lint + 104 CUDA tests incl. fused ops, Split-K, cuBLASLt, CUDA Graphs, scheduler, server)
 cargo clippy --workspace --all-targets --features ferrum-cli/cuda -- -D warnings
 cargo test --workspace --features ferrum-cli/cuda --locked
 
-# 3. Run the P06 Fixed-Trace Scheduling Benchmark (Sequential vs StaticBatch vs Continuous + Chunked Prefill)
-cargo run --release --locked -p ferrum-scheduler --features cuda --example p06_bench -- --model models/qwen2.5-0.5b-instruct --output benchmarks/results/p06_scheduling_bench.json
+# 3. Run P07 optimization benchmarks (Roofline baseline, fusion + cuBLASLt autotune, P06 -> T02 -> T03 CUDA Graph ladder)
+cargo run --release --locked -p ferrum-engine --features cuda --example p07_profile -- --model models/qwen2.5-0.5b-instruct --output benchmarks/results/p07_baseline_profile.json
+cargo run --release --locked -p ferrum-engine --features cuda --example p07_t02_bench -- --model models/qwen2.5-0.5b-instruct --output benchmarks/results/p07_t02_optimization_bench.json --cache-out configs/gemm-autotune-rtx5070.json
+cargo run --release --locked -p ferrum-engine --features cuda --example p07_t03_bench -- --model models/qwen2.5-0.5b-instruct --iters 30 --output benchmarks/results/p07_t03_cuda_graphs_bench.json
 
-# 4. Serve concurrent OpenAI-compatible HTTP/SSE locally on 127.0.0.1:8080 with Continuous Batching + Chunked Prefill + Paged KV
+# 4. Run optional external PyTorch / HuggingFace / Triton comparison (strictly external, zero runtime dependency)
+py -3.13 python/bench/p07_triton_pytorch_compare.py --model models/qwen2.5-0.5b-instruct --output benchmarks/results/p07_external_triton_pytorch_compare.json
+
+# 5. Serve concurrent OpenAI-compatible HTTP/SSE locally on 127.0.0.1:8080 (with P07 fusion + Split-K + CUDA Graphs active)
 cargo build --release --locked -p ferrum-cli --features cuda
 .\target\release\ferrum.exe serve --model models/qwen2.5-0.5b-instruct --backend cuda --dtype bf16 --block-size 16 --kv-blocks 512 --max-active 8 --max-batch-tokens 256 --prefill-chunk-size 64 --port 8080
 
-# 5. Sweep live HTTP/SSE concurrency (C = 1, 2, 4, 8) against the running server
-.\target\release\ferrum.exe bench --url http://127.0.0.1:8080 --model ferrum-local --concurrency 1,2,4,8 --requests-per-level 8 --max-tokens 32 --output benchmarks/results/p06_serve_concurrency.json
+# 6. Sweep live HTTP/SSE concurrency (C = 1, 2, 4, 8) against the running server
+.\target\release\ferrum.exe bench --url http://127.0.0.1:8080 --model ferrum-local --concurrency 1,2,4,8 --requests-per-level 8 --max-tokens 32 --output benchmarks/results/p07_serve_concurrency.json
 ```
 
 ## Documentation and Learning Path
@@ -63,8 +68,9 @@ cargo build --release --locked -p ferrum-cli --features cuda
 - P04: [P04-T01](docs/learning/P04-T01-developer-cli-and-offline-model-management.md), [P04-T02](docs/learning/P04-T02-axum-http-sse-openai-subset-api.md), [P04-T03](docs/learning/P04-T03-backpressure-cancellation-auth-rate-limits-and-clients.md)
 - P05: [P05-T01](docs/learning/P05-T01-kv-memory-math-and-fragmentation.md), [P05-T02](docs/learning/P05-T02-block-allocator-tables-cow-and-event-reclaim.md), [P05-T03](docs/learning/P05-T03-paged-attention-kernel-and-engine-integration.md), [P05-T04](docs/learning/P05-T04-tenant-prefix-cache-lru-eviction-and-metrics.md)
 - P06: [P06-T01](docs/learning/P06-T01-iteration-level-continuous-batching-and-budgets.md), [P06-T02](docs/learning/P06-T02-chunked-prefill-fair-queueing-cancellation-and-backpressure.md), [P06-T03](docs/learning/P06-T03-fixed-trace-scheduling-comparison-and-slo-goodput.md)
+- P07: [P07-T01](docs/learning/P07-T01-profiling-nvtx-and-roofline-analysis.md), [P07-T02](docs/learning/P07-T02-kernel-fusion-splitk-attention-tiled-gemm-and-cublaslt.md), [P07-T03](docs/learning/P07-T03-persistent-metadata-and-cuda-graphs-for-decode-buckets.md), [P07-T04](docs/learning/P07-T04-external-triton-pytorch-comparison-and-p07-gate.md)
 - [GLOSSARY.md](docs/learning/GLOSSARY.md), [ARCHITECTURE.md](docs/learning/ARCHITECTURE.md), [benchmarks/MANIFEST.md](benchmarks/MANIFEST.md)
-- ADRs: [0001](docs/adr/0001-p00-workspace-and-dynamic-cuda-driver-probe.md), [0002](docs/adr/0002-p01-tensor-storage-and-backend-trait.md), [0003](docs/adr/0003-p02-cuda-primary-context-cubin-and-memory-pool.md), [0004](docs/adr/0004-p03-qwen2-safetensors-tiled-online-softmax-and-mixed-precision.md), [0005](docs/adr/0005-p04-dedicated-worker-bounded-channels-and-openai-subset.md), [0006](docs/adr/0006-p05-paged-kv-block-allocator-attention-and-prefix-cache.md), [0007](docs/adr/0007-p06-ragged-batched-paged-attention-continuous-scheduler-and-chunked-prefill.md)
+- ADRs: [0001](docs/adr/0001-p00-workspace-and-dynamic-cuda-driver-probe.md), [0002](docs/adr/0002-p01-tensor-storage-and-backend-trait.md), [0003](docs/adr/0003-p02-cuda-primary-context-cubin-and-memory-pool.md), [0004](docs/adr/0004-p03-qwen2-safetensors-tiled-online-softmax-and-mixed-precision.md), [0005](docs/adr/0005-p04-dedicated-worker-bounded-channels-and-openai-subset.md), [0006](docs/adr/0006-p05-paged-kv-block-allocator-attention-and-prefix-cache.md), [0007](docs/adr/0007-p06-ragged-batched-paged-attention-continuous-scheduler-and-chunked-prefill.md), [0008](docs/adr/0008-p07-hardware-aware-optimization-fusion-cublaslt-and-cuda-graphs.md)
 
 ## License
 Dual-licensed under MIT or Apache-2.0 (see workspace `Cargo.toml`).

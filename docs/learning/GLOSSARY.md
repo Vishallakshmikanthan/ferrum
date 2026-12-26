@@ -119,3 +119,20 @@ This glossary grows with each completed phase. Every acronym and systems term in
 | Service Level Objective | SLO | P06 | Explicit user-facing latency bound (for example, `TTFT <= 500 ms` and `TPOT <= 40 ms`). |
 | Starvation Prevention (Aging Boost) | — | P06 | Promoting any waiting request whose wait exceeds `max_wait_iterations_before_boost` ahead of younger requests so no request waits indefinitely. |
 | Static Batching | — | P06 | Batching up to `B` requests together and holding admission closed until every sequence in the batch finishes. |
+| Arithmetic Intensity | AI (FLOP/B) | P07 | Ratio of floating-point operations performed to total DRAM bytes read and written (`FLOPs / Bytes`); determines whether a kernel is memory-bound or compute-bound. |
+| Autotuning Cache | — | P07 | Persistent JSON lookup table (`configs/gemm-autotune-*.json`) keyed by `(device, CC, dtype, M, K, N, bias)` storing the fastest empirically measured GEMM algorithm. |
+| cuBLASLt | — | P07 | NVIDIA's lightweight matrix-multiply library exposing explicit algorithm heuristics, workspace caps, and fused bias epilogues (`CUBLASLT_EPILOGUE_BIAS`). |
+| CUDA Graph | — | P07 | Immutable GPU execution DAG (`CUgraph` / `CUgraphExec`) recording hundreds of kernels and dependencies once so steady-state decode replays them via a single `cuGraphLaunch`. |
+| Decode Shape Bucket | — | P07 | Fixed padded batch size (`[1, 2, 4, 8]`) used to capture reusable CUDA Graphs without recompiling a separate graph for every dynamic batch count. |
+| External Baseline Comparison | — | P07 | Independent Python benchmark (`python/bench/p07_triton_pytorch_compare.py`) comparing FERRUM kernels and decode against PyTorch/Triton/HuggingFace with zero runtime coupling. |
+| Fixed-Address Staging Buffer | — | P07 | Pre-allocated GPU and pinned-host buffers (`PersistentRaggedMeta`) whose device pointers stay constant across iterations so CUDA Graph replay updates metadata via async DMA without re-capture. |
+| NVIDIA Tools Extension v3 | NVTX3 | P07 | Lightweight C/C++ profiling annotation API marking named CPU/GPU ranges (`NvtxRange`) on Nsight Systems timelines with near-zero overhead. |
+| Nsight Compute / Nsight Systems | `ncu` / `nsys` | P07 | NVIDIA profilers: `nsys` captures system-wide CPU/API/NVTX/GPU timelines; `ncu` collects hardware SM/DRAM performance counters (requires admin/counter permissions on Windows). |
+| Pool Identity Guard | `pool_id` | P07 | Monotonic `u64` identifier plus raw-pointer check (`CudaGraphExec::launch_verified`) preventing stale CUDA Graphs from launching against a replaced KV cache allocation. |
+| Ridge Point | — | P07 | Hardware Roofline transition (`Peak FLOP/s / Peak DRAM BW`) separating memory-bandwidth-bound kernels (`AI < ridge`) from compute-bound kernels (`AI >= ridge`). |
+| Roofline Model | — | P07 | Performance ceiling model bounding kernel throughput by `min(Peak Compute, AI * Peak Bandwidth)`. |
+| Shared-Memory Tiled GEMM | — | P07 | Custom SIMT matrix multiply (`64x64x16` SMEM tiles with `+1` bank-conflict padding and `4x4` register blocking) contrasting hand-written CUDA C++ against Tensor Core `cuBLASLt`. |
+| Split-K FlashDecoding | — | P07 | Attention parallelization splitting long KV contexts across `S` CUDA blocks per `(token, head)` and merging partial `(m, l, o)` states via log-sum-exp reduction (`ferrum_paged_gqa_splitk_reduce`). |
+| Stream Capture | — | P07 | Recording GPU kernel launches and async copies on a non-blocking stream (`cuStreamBeginCapture_v2` .. `cuStreamEndCapture`) into a replayable `CUgraph` without executing them immediately. |
+| Vertical Operator Fusion | — | P07 | Merging sequential elementwise/normalization/projection stages (`fused_add_rms_norm`, `fused_q_bias_rope`, `fused_kv_bias_rope_paged_write`) into one kernel so intermediates stay in registers. |
+| Warp-Cooperative Coalescing | — | P07 | Mapping a 32-thread warp across `head_dim = 64` (2 elements/lane) so paged KV loads issue contiguous 128-byte DRAM transactions instead of strided scalar reads. |
