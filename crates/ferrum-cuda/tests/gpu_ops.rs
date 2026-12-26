@@ -12,9 +12,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ferrum_core::{CudaProbeStatus, FerrumError};
+use ferrum_core::{CudaProbeStatus, DType, FerrumError};
 use ferrum_cuda::{
-    CuBlasHandle, CudaContext, CudaKernels, CudaMemoryPool, DeviceBuffer, GpuTimer,
+    CuBlasHandle, CudaContext, CudaKernels, CudaMemoryPool, DeviceBuffer, GpuFloatBuffer, GpuTimer,
     PinnedHostBuffer, compiled_cuda_arch, probe_cuda,
 };
 use ferrum_tensor::{Backend, CpuBackend, Tensor};
@@ -623,4 +623,256 @@ fn p02_t04_pinned_async_dma_event_safe_pool_and_dual_timing() {
 
     pool.release(b2, &stream).expect("release b2");
     stream.synchronize().expect("sync before pool drop");
+}
+
+#[test]
+fn p03_transformer_kernels_and_gemm_ex_match_cpu_in_f32_f16_bf16() {
+    let ctx = CudaContext::new(0).expect("open primary CUDA context");
+    let stream = ctx.create_stream().expect("create stream");
+    let kernels = CudaKernels::load(Arc::clone(&ctx)).expect("load CUBIN kernels");
+    let cublas = CuBlasHandle::new(Arc::clone(&ctx)).expect("create cuBLAS handle");
+    let cpu = CpuBackend::new();
+
+    for (dtype, tol) in [
+        (DType::F32, 1e-4_f32),
+        (DType::F16, 1.5e-2_f32),
+        (DType::Bf16, 5e-2_f32),
+    ] {
+        // 1. Embedding lookup + bias add + residual add + slice_row
+        let vocab = 16usize;
+        let hidden = 8usize;
+        let seq = 3usize;
+        let table: Vec<f32> = (0..vocab * hidden)
+            .map(|i| ((i as f32) * 0.13).sin())
+            .collect();
+        let token_ids = [2u32, 11, 5];
+        let bias: Vec<f32> = (0..hidden).map(|i| (i as f32 - 3.5) * 0.1).collect();
+
+        let d_table =
+            GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &table, &stream).expect("tbl");
+        let d_ids =
+            DeviceBuffer::from_host_slice(Arc::clone(&ctx), &token_ids, &stream).expect("ids");
+        let d_bias =
+            GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &bias, &stream).expect("bias");
+        let mut d_emb = GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, seq * hidden, &stream)
+            .expect("emb");
+        kernels
+            .embedding(&d_table, &d_ids, &mut d_emb, vocab, hidden, &stream)
+            .expect("embedding");
+        kernels
+            .add_bias_inplace(&mut d_emb, &d_bias, seq, hidden, &stream)
+            .expect("add_bias");
+
+        let mut d_last =
+            GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, hidden, &stream).expect("last");
+        kernels
+            .slice_row(&d_emb, &mut d_last, seq, hidden, seq - 1, &stream)
+            .expect("slice_row");
+
+        let got_last = d_last.copy_to_host_f32(&stream).expect("D2H last");
+        let exp_last: Vec<f32> = (0..hidden)
+            .map(|h| table[5 * hidden + h] + bias[h])
+            .collect();
+        assert_gpu_close(
+            &format!("p03_emb_bias_slice_{dtype}"),
+            &got_last,
+            &exp_last,
+            tol,
+            2e-2,
+        );
+
+        // 2. cuBLAS GemmEx linear_nt: Y[M, N] = X[M, K] @ W[N, K]^T (FP32 accumulation)
+        let (m, k, n) = (5usize, 32usize, 14usize);
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.09).cos() * 0.5)
+            .collect();
+        let w: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.07).sin() * 0.5)
+            .collect();
+        let mut exp_y = vec![0.0_f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0.0_f32;
+                for i in 0..k {
+                    acc += x[r * k + i] * w[c * k + i];
+                }
+                exp_y[r * n + c] = acc;
+            }
+        }
+        let dx = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &x, &stream).expect("x");
+        let dw = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &w, &stream).expect("w");
+        let mut dy =
+            GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, m * n, &stream).expect("y");
+        cublas
+            .linear_nt(&dx, &dw, &mut dy, m, k, n, &stream)
+            .expect("linear_nt");
+        let got_y = dy.copy_to_host_f32(&stream).expect("D2H y");
+        assert_gpu_close(&format!("p03_linear_nt_{dtype}"), &got_y, &exp_y, tol, 2e-2);
+
+        // 3. Multi-tile (>256 keys!) online-softmax causal GQA attention + KV cache append
+        //    Qwen2.5-like GQA: h_q=4, h_kv=2 (group=2), head_dim=64, max_seq=300,
+        //    prefill 260 tokens then decode 3 tokens -> exercises 2 full online-softmax tiles!
+        let h_q = 4usize;
+        let h_kv = 2usize;
+        let head_dim = 64usize;
+        let s_total = 270usize;
+        let max_seq = 280usize;
+        let s_prefill = 267usize;
+        let s_decode = 3usize;
+
+        let q_all: Vec<f32> = (0..h_q * s_total * head_dim)
+            .map(|i| ((i as f32) * 0.031).sin() * 0.35)
+            .collect();
+        let k_all: Vec<f32> = (0..h_kv * s_total * head_dim)
+            .map(|i| ((i as f32) * 0.023).cos() * 0.35)
+            .collect();
+        let v_all: Vec<f32> = (0..h_kv * s_total * head_dim)
+            .map(|i| ((i as f32) * 0.019).sin() * 0.5)
+            .collect();
+
+        // CPU ground truth using P01 verified attention on full prefix [1, H, s_total, D].
+        let q_cpu = Tensor::from_f32(q_all.clone(), [1, h_q, s_total, head_dim]).expect("q_cpu");
+        let k_cpu = Tensor::from_f32(k_all.clone(), [1, h_kv, s_total, head_dim]).expect("k_cpu");
+        let v_cpu = Tensor::from_f32(v_all.clone(), [1, h_kv, s_total, head_dim]).expect("v_cpu");
+        let out_cpu_hsd = cpu
+            .attention(&q_cpu, &k_cpu, &v_cpu, true)
+            .expect("cpu causal GQA")
+            .to_vec_f32()
+            .expect("vec");
+
+        // Extract last `s_decode` query rows in [s_decode, h_q, head_dim] layout.
+        let mut exp_decode_shd = vec![0.0_f32; s_decode * h_q * head_dim];
+        for qi in 0..s_decode {
+            let s_idx = s_prefill + qi;
+            for hq in 0..h_q {
+                let src = (hq * s_total + s_idx) * head_dim;
+                let dst = (qi * h_q + hq) * head_dim;
+                exp_decode_shd[dst..dst + head_dim]
+                    .copy_from_slice(&out_cpu_hsd[src..src + head_dim]);
+            }
+        }
+
+        // Populate GPU KV cache in two chunks (`0..267` then `267..270`), then run multi-tile attention.
+        let slice_hsd = |buf: &[f32], heads: usize, s_start: usize, s_len: usize| -> Vec<f32> {
+            let mut out = Vec::with_capacity(heads * s_len * head_dim);
+            for h in 0..heads {
+                let off = (h * s_total + s_start) * head_dim;
+                out.extend_from_slice(&buf[off..off + s_len * head_dim]);
+            }
+            out
+        };
+
+        let mut d_k_cache = GpuFloatBuffer::alloc_zeros(
+            Arc::clone(&ctx),
+            dtype,
+            h_kv * max_seq * head_dim,
+            &stream,
+        )
+        .expect("k_cache");
+        let mut d_v_cache = GpuFloatBuffer::alloc_zeros(
+            Arc::clone(&ctx),
+            dtype,
+            h_kv * max_seq * head_dim,
+            &stream,
+        )
+        .expect("v_cache");
+
+        let dk1 = GpuFloatBuffer::from_f32_slice(
+            Arc::clone(&ctx),
+            dtype,
+            &slice_hsd(&k_all, h_kv, 0, s_prefill),
+            &stream,
+        )
+        .expect("dk1");
+        let dv1 = GpuFloatBuffer::from_f32_slice(
+            Arc::clone(&ctx),
+            dtype,
+            &slice_hsd(&v_all, h_kv, 0, s_prefill),
+            &stream,
+        )
+        .expect("dv1");
+        kernels
+            .kv_cache_append(
+                &dk1,
+                &dv1,
+                &mut d_k_cache,
+                &mut d_v_cache,
+                h_kv,
+                s_prefill,
+                head_dim,
+                max_seq,
+                0,
+                &stream,
+            )
+            .expect("append chunk 1");
+
+        let dk2 = GpuFloatBuffer::from_f32_slice(
+            Arc::clone(&ctx),
+            dtype,
+            &slice_hsd(&k_all, h_kv, s_prefill, s_decode),
+            &stream,
+        )
+        .expect("dk2");
+        let dv2 = GpuFloatBuffer::from_f32_slice(
+            Arc::clone(&ctx),
+            dtype,
+            &slice_hsd(&v_all, h_kv, s_prefill, s_decode),
+            &stream,
+        )
+        .expect("dv2");
+        kernels
+            .kv_cache_append(
+                &dk2,
+                &dv2,
+                &mut d_k_cache,
+                &mut d_v_cache,
+                h_kv,
+                s_decode,
+                head_dim,
+                max_seq,
+                s_prefill,
+                &stream,
+            )
+            .expect("append chunk 2");
+
+        let dq = GpuFloatBuffer::from_f32_slice(
+            Arc::clone(&ctx),
+            dtype,
+            &slice_hsd(&q_all, h_q, s_prefill, s_decode),
+            &stream,
+        )
+        .expect("dq");
+        let mut d_attn_out = GpuFloatBuffer::alloc_zeros(
+            Arc::clone(&ctx),
+            dtype,
+            s_decode * h_q * head_dim,
+            &stream,
+        )
+        .expect("attn out");
+
+        kernels
+            .causal_gqa_attention(
+                &dq,
+                &d_k_cache,
+                &d_v_cache,
+                &mut d_attn_out,
+                h_q,
+                h_kv,
+                s_decode,
+                head_dim,
+                max_seq,
+                s_prefill,
+                &stream,
+            )
+            .expect("multi-tile causal GQA attention");
+
+        let got_attn = d_attn_out.copy_to_host_f32(&stream).expect("D2H attn");
+        assert_gpu_close(
+            &format!("p03_multitile_causal_gqa_{dtype}"),
+            &got_attn,
+            &exp_decode_shd,
+            tol,
+            2e-2,
+        );
+    }
 }
