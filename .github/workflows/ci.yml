@@ -1,4 +1,4 @@
-name: CI (CPU)
+name: CI (CPU, Fuzz, Stress & Audit)
 
 on:
   push:
@@ -12,7 +12,7 @@ env:
 
 jobs:
   cpu-check:
-    name: CPU Format, Lint, Test, and Doctor (${{ matrix.os }})
+    name: CPU Format, Lint, Fuzz, Stress & Distributed (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -31,14 +31,41 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting (rustfmt)
+      - name: Check formatting (stable workspace)
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy (CPU configuration)
+      - name: Run Clippy (stable CPU configuration)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run workspace unit and integration tests (CPU configuration)
+      - name: Run workspace unit, integration, parser fuzz, and scheduler stress tests
         run: cargo test --workspace --locked
 
       - name: Verify CPU-mode doctor JSON manifest reports actionable blocked GPU status
         run: cargo run --locked -p ferrum-cli -- doctor --json
+
+      - name: Verify isolated P10 distributed research workspace (fmt, clippy, loopback tests)
+        working-directory: experiments/distributed
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Run dependency, license, provenance, and forbid(unsafe_code) policy audit
+        run: python3 scripts/dependency_audit.py --strict
+        if: runner.os == 'Linux'
+
+      - name: Run dependency, license, provenance, and forbid(unsafe_code) policy audit (Windows)
+        run: python scripts/dependency_audit.py --strict
+        if: runner.os == 'Windows'
+
+  rustsec-audit:
+    name: RustSec Security Advisory Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Audit Cargo.lock against RustSec advisory database
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

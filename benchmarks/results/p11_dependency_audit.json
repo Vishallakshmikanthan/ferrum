@@ -1,0 +1,133 @@
+{
+  "audit": "FERRUM P11-T02 Dependency, License, Provenance & Unsafe Policy Audit",
+  "policy_status": "PASS",
+  "policy_violations": [],
+  "workspaces": [
+    {
+      "workspace": "stable_workspace",
+      "manifest_path": "Cargo.toml",
+      "workspace_member_count": 9,
+      "external_crates_count": 270,
+      "sources": {
+        "registry+https://github.com/rust-lang/crates.io-index": 270
+      },
+      "license_counts": {
+        "MIT OR Apache-2.0": 128,
+        "MIT": 51,
+        "Apache-2.0 OR MIT": 22,
+        "Unicode-3.0": 18,
+        "MIT/Apache-2.0": 15,
+        "Apache-2.0": 12,
+        "Unlicense OR MIT": 4,
+        "Zlib OR Apache-2.0 OR MIT": 4,
+        "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT": 3,
+        "Zlib": 2,
+        "Unlicense/MIT": 2,
+        "BSD-2-Clause OR Apache-2.0 OR MIT": 2,
+        "MPL-2.0": 1,
+        "Apache-2.0/MIT": 1,
+        "MIT AND BSD-3-Clause": 1,
+        "MIT OR Apache-2.0 OR LGPL-2.1-or-later": 1,
+        "Apache-2.0 OR BSL-1.0": 1,
+        "(MIT OR Apache-2.0) AND Unicode-3.0": 1,
+        "BSL-1.0": 1
+      },
+      "non_crates_io_dependencies": [],
+      "forbidden_licenses": [],
+      "weak_copyleft_disclosures": [
+        {
+          "name": "colored",
+          "version": "3.1.1",
+          "license": "MPL-2.0",
+          "repository": "https://github.com/mackwic/colored"
+        }
+      ],
+      "duplicate_crate_versions_count": 5
+    },
+    {
+      "workspace": "experiments_distributed",
+      "manifest_path": "experiments/distributed/Cargo.toml",
+      "workspace_member_count": 1,
+      "external_crates_count": 175,
+      "sources": {
+        "registry+https://github.com/rust-lang/crates.io-index": 175
+      },
+      "license_counts": {
+        "MIT OR Apache-2.0": 79,
+        "MIT": 24,
+        "Unicode-3.0": 18,
+        "Apache-2.0 OR MIT": 17,
+        "Apache-2.0": 10,
+        "MIT/Apache-2.0": 7,
+        "Unlicense OR MIT": 4,
+        "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT": 3,
+        "Zlib OR Apache-2.0 OR MIT": 2,
+        "Zlib": 2,
+        "Unlicense/MIT": 2,
+        "BSD-2-Clause OR Apache-2.0 OR MIT": 2,
+        "MPL-2.0": 1,
+        "Apache-2.0/MIT": 1,
+        "MIT OR Apache-2.0 OR LGPL-2.1-or-later": 1,
+        "(MIT OR Apache-2.0) AND Unicode-3.0": 1,
+        "BSL-1.0": 1
+      },
+      "non_crates_io_dependencies": [],
+      "forbidden_licenses": [],
+      "weak_copyleft_disclosures": [
+        {
+          "name": "colored",
+          "version": "3.1.1",
+          "license": "MPL-2.0",
+          "repository": "https://github.com/mackwic/colored"
+        }
+      ],
+      "duplicate_crate_versions_count": 5
+    }
+  ],
+  "forbid_unsafe_policy": {
+    "checked_files": [
+      {
+        "file": "crates/ferrum-core/src/lib.rs",
+        "forbid_unsafe_code": true
+      },
+      {
+        "file": "crates/ferrum-tensor/src/lib.rs",
+        "forbid_unsafe_code": true
+      },
+      {
+        "file": "crates/ferrum-kv/src/lib.rs",
+        "forbid_unsafe_code": true
+      },
+      {
+        "file": "crates/ferrum-model/src/lib.rs",
+        "forbid_unsafe_code": true
+      },
+      {
+        "file": "crates/ferrum-engine/src/lib.rs",
+        "forbid_unsafe_code": true
+      },
+      {
+        "file": "crates/ferrum-scheduler/src/lib.rs",
+        "forbid_unsafe_code": true
+      },
+      {
+        "file": "crates/ferrum-server/src/lib.rs",
+        "forbid_unsafe_code": true
+      },
+      {
+        "file": "crates/ferrum-cli/src/main.rs",
+        "forbid_unsafe_code": true
+      },
+      {
+        "file": "experiments/distributed/src/lib.rs",
+        "forbid_unsafe_code": true
+      }
+    ],
+    "violations": []
+  },
+  "local_cargo_audit": {
+    "status": "BLOCKED",
+    "reason": "cargo-audit binary not installed locally (GitHub Actions CI runs rustsec/audit-check@v2).",
+    "vulnerabilities": null
+  }
+}

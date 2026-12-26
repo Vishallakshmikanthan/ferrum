@@ -1,0 +1,48 @@
+name: CI (Optional CUDA GPU & Compute-Sanitizer)
+
+# Opt-in manual workflow for self-hosted NVIDIA CUDA runners.
+# Never blocks standard GitHub-hosted CPU PR checks.
+on:
+  workflow_dispatch:
+    inputs:
+      run_sanitizer:
+        description: "Run NVIDIA compute-sanitizer (memcheck + racecheck) on CUDA tests"
+        required: false
+        default: true
+        type: boolean
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  cuda-gpu-check:
+    name: CUDA Build, Lint, GPU Tests & Optional Sanitizer
+    runs-on: [self-hosted, gpu, cuda]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Probe NVIDIA GPU & CUDA Toolkit
+        run: |
+          nvidia-smi --query-gpu=name,memory.total,compute_cap,driver_version --format=csv,noheader
+          nvcc --version
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (CUDA configuration)
+        run: cargo clippy --workspace --all-targets --features ferrum-cli/cuda -- -D warnings
+
+      - name: Run full CUDA test suite
+        run: cargo test --workspace --features ferrum-cli/cuda --locked
+
+      - name: Verify live GPU doctor gate
+        run: cargo run --locked -p ferrum-cli --features cuda -- doctor --require-gpu --json
+
+      - name: Optional compute-sanitizer verification (memcheck & racecheck)
+        if: ${{ inputs.run_sanitizer }}
+        run: |
+          compute-sanitizer --tool memcheck --leak-check full cargo test --locked -p ferrum-cuda --features cuda --test gpu_ops -- --test-threads=1
+          compute-sanitizer --tool racecheck cargo test --locked -p ferrum-cuda --features cuda --test gpu_ops -- --test-threads=1
