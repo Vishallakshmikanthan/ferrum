@@ -1,0 +1,23 @@
+[package]
+name = "ferrum-engine"
+description = "Qwen2 decoder-only Transformer forward pass (CPU FP32 and GPU FP32/FP16/BF16), contiguous KV cache, and seeded sampling for FERRUM."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+cuda = ["dep:ferrum-cuda", "ferrum-cuda/cuda"]
+
+[dependencies]
+ferrum-core.workspace = true
+ferrum-cuda = { workspace = true, optional = true }
+ferrum-model.workspace = true
+ferrum-tensor.workspace = true
+serde.workspace = true
+serde_json.workspace = true
