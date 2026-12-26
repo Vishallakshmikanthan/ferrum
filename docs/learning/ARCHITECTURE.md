@@ -63,7 +63,7 @@ flowchart TD
   PY3 -.->|"differential verification"| ENGINE
 ```
 
-## Crate Ownership and Safety Boundaries (P00–P08)
+## Crate Ownership and Safety Boundaries (P00–P09)
 
 | Crate / Dir | Path | `unsafe` Policy | Dependencies (Workspace) | Responsibility |
 | :--- | :--- | :--- | :--- | :--- |
@@ -78,3 +78,4 @@ flowchart TD
 | `ferrum-server` | `crates/ferrum-server` | `#![forbid(unsafe_code)]` (both CPU & CUDA modes) | `ferrum-core`, `ferrum-kv`, `ferrum-model`, `ferrum-engine`, `ferrum-scheduler`, optional `ferrum-cuda` | Loopback-default Axum HTTP/SSE server, strict OpenAI subset validation, `X-Ferrum-Tenant` fairness + prefix isolation, dedicated OS worker running concurrent `ContinuousScheduler` (inheriting P07 CUDA Graphs & fused ops), bounded queues (`503`), timeouts (`504`), RAII cancel-on-drop, Bearer auth (`401`), rate limits (`429`), Prometheus KV/prefix/scheduler metrics. |
 | `ferrum-cli` | `crates/ferrum-cli` | `#![forbid(unsafe_code)]` (both CPU & CUDA modes) | `ferrum-core`, `ferrum-cuda`, `ferrum-model`, `ferrum-engine`, `ferrum-server` | Unified `ferrum` binary: `doctor`, `model fetch`/`inspect`, `run`, `serve` (`--block-size`, `--kv-blocks`, `--max-active`, `--max-batch-tokens`, `--prefill-chunk-size`), and `bench`. |
 | `python/client` & `python/bench` | `python/client/ferrum_client.py`, `python/bench/p07_triton_pytorch_compare.py` | Python client & external benchmark (non-runtime) | `openai 3.76.1`, `torch 2.12`, `transformers 5.27.1` (optional `triton`) | Official Python OpenAI SDK client + `--smoke-test` suite, and external PyTorch/HF/Triton P07-T04 benchmark harness. |
+| `experiments/cuda-rust` | `experiments/cuda-rust/{cutile-exp,oxide-exp,oxide-verify-exp}` | **Excluded from root workspace** (`exclude = ["experiments"]`); experimental alpha research only | Pinned `NVIDIA/cuda-rust` (`cutile-exp` @ `92b6886933` on Rust `1.101.0`; `oxide-exp` & `oxide-verify-exp` @ `cuda-oxide/v0.5.0` `32b93c104d` on Rust `1.99.1` + Lean `v4.33.1`) | Isolated native CUDA Rust evaluation: Tile IR (`cutile-rs`), SIMT Rust (`cuda-oxide`), 3-way `vector_add` & `RMSNorm` CUDA-event benchmarks vs CUDA C++, and compile-time Lean 4 `#[verify]` positive & negative proofs (`cute-rs` CUTLASS compiler honestly **BLOCKED** on Windows). |

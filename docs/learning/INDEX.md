@@ -17,6 +17,7 @@ This index tracks every phase, task lesson, architecture reference, and decision
 - [ADR 0007: Ragged Batched Paged Attention, Continuous Scheduler, Chunked Prefill, and Multi-Tenant Fair Queueing](../adr/0007-p06-ragged-batched-paged-attention-continuous-scheduler-and-chunked-prefill.md)
 - [ADR 0008: NVTX3 Profiling, Kernel Fusion, Split-K Paged Attention, `cuBLASLt` Autotuning, and Decode CUDA Graphs](../adr/0008-p07-hardware-aware-optimization-fusion-cublaslt-and-cuda-graphs.md)
 - [ADR 0009: Weight-Only Quantization, Fused Dequant GEMM, Blackwell FP8/NVFP4 Probes, and Speculative Decoding](../adr/0009-p08-quantization-blackwell-fp8-nvfp4-and-speculative-decoding.md)
+- [ADR 0010: Isolating Experimental Native CUDA Rust (`cutile-rs`, `cuda-oxide`, Lean 4 Preview) from FERRUM's Stable Runtime](../adr/0010-p09-experimental-cuda-rust-isolation-and-verification.md)
 
 ## Progress Table
 
@@ -49,10 +50,12 @@ This index tracks every phase, task lesson, architecture reference, and decision
 | P07 | T02 | Vertical kernel fusion, warp-coop Split-K FlashDecoding, tiled GEMM & `cuBLASLt` autotuning | [P07-T02](P07-T02-kernel-fusion-splitk-attention-tiled-gemm-and-cublaslt.md) | verified | Passed (owner approved) |
 | P07 | T03 | Persistent pinned metadata, fixed-bucket `[1,2,4,8]` decode CUDA Graphs & `pool_id` guard | [P07-T03](P07-T03-persistent-metadata-and-cuda-graphs-for-decode-buckets.md) | verified | Passed (owner approved) |
 | P07 | T04 | External Triton/PyTorch CUDA comparison, serving re-benchmarks & P07 gate | [P07-T04](P07-T04-external-triton-pytorch-comparison-and-p07-gate.md) | verified | Passed (owner approved) |
-| P08 | T01 | Weight-only INT8/INT4 quantization, reference matmul & perplexity | [P08-T01](P08-T01-weight-only-int8-int4-quantization-and-perplexity.md) | verified | Passed (awaiting owner review) |
-| P08 | T02 | Fused W8A16/W4A16 CUDA kernels & Blackwell FP8/NVFP4 probes | [P08-T02](P08-T02-fused-dequant-gemm-and-blackwell-fp8-nvfp4.md) | verified | Passed (awaiting owner review) |
-| P08 | T03 | Speculative decoding, rejection sampling & KV rollback | [P08-T03](P08-T03-speculative-decoding-rejection-sampling-and-kv-rollback.md) | verified | Passed (awaiting owner review) |
-| P08 | T04 | Adaptive draft length, E2E benchmarks & P08 gate | [P08-T04](P08-T04-adaptive-drafting-and-p08-gate.md) | verified | Passed (awaiting owner review) |
-| P09 | T01–T03 | Experimental native CUDA Rust (`cuda-oxide`, `cutile-rs`) | — | planned | Not started |
+| P08 | T01 | Weight-only INT8/INT4 quantization, reference matmul & perplexity | [P08-T01](P08-T01-weight-only-int8-int4-quantization-and-perplexity.md) | verified | Passed (owner approved) |
+| P08 | T02 | Fused W8A16/W4A16 CUDA kernels & Blackwell FP8/NVFP4 probes | [P08-T02](P08-T02-fused-dequant-gemm-and-blackwell-fp8-nvfp4.md) | verified | Passed (owner approved) |
+| P08 | T03 | Speculative decoding, rejection sampling & KV rollback | [P08-T03](P08-T03-speculative-decoding-rejection-sampling-and-kv-rollback.md) | verified | Passed (owner approved) |
+| P08 | T04 | Adaptive draft length, E2E benchmarks & P08 gate | [P08-T04](P08-T04-adaptive-drafting-and-p08-gate.md) | verified | Passed (owner approved) |
+| P09 | T01 | NVIDIA CUDA Rust releases, isolated workspaces, `cutile-rs` & `cuda-oxide` vector-add | [P09-T01](P09-T01-cuda-rust-releases-toolchain-and-hello-kernels.md) | verified | Passed (awaiting owner review) |
+| P09 | T02 | Porting `RMSNorm` to `cuda-oxide` & `cutile-rs` and 3-way GPU benchmark vs CUDA C++ | [P09-T02](P09-T02-rmsnorm-port-and-cuda-cpp-comparison.md) | verified | Passed (awaiting owner review) |
+| P09 | T03 | Compile-time Lean 4 `#[verify]` proofs, PTX trap elision & `cute-rs` Windows audit | [P09-T03](P09-T03-lean-verification-and-cute-rs-preview.md) | verified | Passed (awaiting owner review) |
 | P10 | T01–T03 | Distributed inference research (optional) | — | planned | Not started |
 | P11 | T01–T03 | Release and recruitment evidence | — | planned | Not started |
