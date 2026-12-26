@@ -1000,7 +1000,9 @@ fn p07_t03_cuda_graph_decode_buckets_eager_fallback_cancellation_and_pool_swap()
         .free_table(&mut g_tables[2], Some(final_fence))
         .expect("free 2");
     graph_engine.cuda_stream().synchronize().expect("sync");
-    let _ = g_alloc.poll_reclaim().expect("poll reclaim");
+    let _ = g_alloc
+        .wait_and_reclaim_all()
+        .expect("wait and reclaim all fences");
     assert_eq!(g_alloc.stats().allocated_blocks, 0);
     assert_eq!(g_alloc.stats().pending_reclaim_blocks, 0);
 

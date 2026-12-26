@@ -234,6 +234,40 @@ impl Qwen2Config {
             )));
         }
 
+        // Checked overflow guards for all derived tensor element counts and byte sizes
+        // (discovered via P11-T02 parser fuzzing: rejects hostile `usize::MAX` config dimensions).
+        if u32::try_from(self.vocab_size).is_err() {
+            return Err(FerrumError::Overflow {
+                context: "Qwen2 config vocab_size exceeds u32 token ID range",
+            });
+        }
+        let kv_dim =
+            self.num_key_value_heads
+                .checked_mul(head_dim)
+                .ok_or(FerrumError::Overflow {
+                    context: "Qwen2 config kv_dim",
+                })?;
+        for (ctx, a, b) in [
+            ("embed_tokens byte size", self.vocab_size, self.hidden_size),
+            (
+                "mlp weight byte size",
+                self.hidden_size,
+                self.intermediate_size,
+            ),
+            ("q_proj byte size", self.hidden_size, self.hidden_size),
+            ("kv_proj byte size", self.hidden_size, kv_dim),
+            (
+                "kv cache per-token byte size",
+                self.num_hidden_layers,
+                kv_dim,
+            ),
+        ] {
+            let _ = a
+                .checked_mul(b)
+                .and_then(|elems| elems.checked_mul(4))
+                .ok_or(FerrumError::Overflow { context: ctx })?;
+        }
+
         // Validate that every EOS token ID sits inside vocabulary bounds.
         for &eos in &self.merged_eos_token_ids {
             if (eos as usize) >= self.vocab_size {
