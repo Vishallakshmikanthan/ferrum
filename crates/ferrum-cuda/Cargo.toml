@@ -1,0 +1,21 @@
+[package]
+name = "ferrum-cuda"
+description = "CUDA Driver API boundary and runtime hardware probe for FERRUM."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# CPU-only by default so `cargo test --workspace` works without CUDA or an NVIDIA GPU.
+default = []
+# Enables dynamic runtime loading of the CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`).
+cuda = ["dep:libloading"]
+
+[dependencies]
+ferrum-core.workspace = true
+libloading = { workspace = true, optional = true }
