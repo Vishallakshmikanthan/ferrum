@@ -1,0 +1,65 @@
+FERRUM — Third-Party Notices and Attribution
+============================================
+
+FERRUM itself is dual-licensed under the MIT License (LICENSE-MIT) or the
+Apache License, Version 2.0 (LICENSE-APACHE), at your option.
+
+This repository is a research-grade local LLM inference runtime built from
+first principles. It does NOT vendor third-party model weights, proprietary
+NVIDIA runtime binaries, or copied inference engine source code.
+
+1. Rust Crate Dependencies (Cargo.lock — 270 external crates from crates.io)
+---------------------------------------------------------------------------
+All direct and transitive dependencies in the stable workspace are resolved
+from `crates.io-index` with pinned checksums in `Cargo.lock`.
+Summary of resolved license families (reproducible via `scripts/dependency_audit.py`):
+- Permissive (MIT, Apache-2.0, BSD-2/3-Clause, Zlib, Unlicense, BSL-1.0,
+  Unicode-3.0, Apache-2.0 WITH LLVM-exception): 268 crates
+- Disjunctive permissive/LGPL (`r-efi` 7.2.0: `MIT OR Apache-2.0 OR LGPL-2.1-or-later`,
+  used under MIT / Apache-2.0): 1 crate
+- Weak file-level copyleft (`colored` 3.1.1, transitive dependency of `tokenizers`:
+  `MPL-2.0`, unmodified upstream crate, https://github.com/mackwic/colored): 1 crate
+- GPL / AGPL strong copyleft dependencies: 0 crates
+
+Key direct workspace dependencies include:
+- `tokio`, `axum`, `serde`, `serde_json`, `clap`, `thiserror`, `tracing`,
+  `tracing-subscriber`, `sha2`, `half`, `libloading`, `reqwest`, `sysinfo`
+  (MIT / Apache-2.0)
+- `safetensors` and `tokenizers` (Hugging Face, Apache-2.0)
+
+2. Pinned Evaluation Model Weights (Downloaded Locally, Never Committed)
+------------------------------------------------------------------------
+- `Qwen/Qwen2.5-0.5B-Instruct`
+  - Pinned revision: `7ae557604adf67be50417f59c2c2f167def9a775`
+  - License: Apache-2.0 (Qwen Team / Alibaba Cloud)
+  - Source: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct
+  - Local `models/` directory is gitignored; users fetch weights explicitly via
+    `ferrum model fetch` with pinned commit SHA and SHA-256 verification.
+- `tests/fixtures/p08_perplexity_sample.txt`:
+  - Fixed licensed technical text fixture authored inside FERRUM under this
+    repository's dual MIT / Apache-2.0 license.
+
+3. NVIDIA Tooling and Headers (Dynamically Loaded / External Host Install)
+--------------------------------------------------------------------------
+- CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`), `cuBLAS`, `cuBLASLt`,
+  `nvcc`, `compute-sanitizer`, `nsys`, and `nvtx3` headers are provided by the
+  user's local NVIDIA Driver / CUDA Toolkit installation under NVIDIA's CUDA
+  Toolkit EULA / NVTX Apache-2.0 headers. FERRUM loads driver and cuBLAS
+  libraries dynamically at runtime and ships zero proprietary NVIDIA binaries.
+
+4. Isolated Experimental Workspaces (`experiments/`, Excluded from Stable Build)
+--------------------------------------------------------------------------------
+- `experiments/cuda-rust/` (Phase P09) references upstream `NVIDIA/cuda-rust`
+  (`cutile-rs`, `cuda-oxide v0.5.0`, Apache-2.0,
+  https://github.com/NVIDIA/cuda-rust) and optional Lean 4 `v4.33.1`
+  (Apache-2.0). Excluded from root `Cargo.toml`.
+- `experiments/distributed/` (Phase P10) is pure-Rust (`MIT OR Apache-2.0`),
+  reusing FERRUM's own crates and `crates.io` dependencies (`Cargo.lock`
+  committed inside `experiments/distributed/`).
+
+5. Research & Academic References (Design Inspiration Only — Clean-Room Code)
+-----------------------------------------------------------------------------
+- PagedAttention / vLLM: Kwon et al., SOSP 2023 (arXiv:2309.06180)
+- FlashAttention: Dao et al., NeurIPS 2022 (arXiv:2205.14135)
+- Speculative Decoding: Leviathan et al., ICML 2023 (arXiv:2211.17192)
+- NVIDIA Dynamo Disaggregated Serving Documentation
