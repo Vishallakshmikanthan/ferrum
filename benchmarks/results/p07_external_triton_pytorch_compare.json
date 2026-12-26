@@ -1,0 +1,154 @@
+{
+  "phase": "P07-T04",
+  "role": "external_benchmark_only_not_runtime_dependency",
+  "os": "Windows 11",
+  "python_version": "3.13.14",
+  "torch_version": "2.12.0.dev20260408+cu128",
+  "cuda_device": "NVIDIA GeForce RTX 5070 Laptop GPU",
+  "dtype": "bf16",
+  "triton": {
+    "status": "BLOCKED",
+    "version": null,
+    "reason": "ModuleNotFoundError: No module named 'triton'",
+    "remediation": "Upstream OpenAI Triton targets Linux x86_64 CUDA. On Windows, either run this script inside WSL2/Linux with `pip install triton` or install a matching `triton-windows` wheel for your Python/PyTorch version.",
+    "benchmarks": []
+  },
+  "pytorch_cuda": {
+    "add_rmsnorm": [
+      {
+        "label": "pytorch_add_plus_rmsnorm_rows1_h896",
+        "rows": 1,
+        "hidden": 896,
+        "p50_ms": 0.03891199827194214
+      },
+      {
+        "label": "pytorch_add_plus_rmsnorm_rows8_h896",
+        "rows": 8,
+        "hidden": 896,
+        "p50_ms": 0.03830400109291077
+      },
+      {
+        "label": "pytorch_add_plus_rmsnorm_rows128_h896",
+        "rows": 128,
+        "hidden": 896,
+        "p50_ms": 0.038336001336574554
+      }
+    ],
+    "gemm_linear": [
+      {
+        "shape": "1x896x896",
+        "has_bias": true,
+        "p50_ms": 0.057920001447200775,
+        "achieved_tflops": 0.027721546268669833,
+        "achieved_bw_gbps": 27.783424720162404
+      },
+      {
+        "shape": "8x896x896",
+        "has_bias": true,
+        "p50_ms": 0.03017600066959858,
+        "achieved_tflops": 0.4256712524844623,
+        "achieved_bw_gbps": 54.15906560628203
+      },
+      {
+        "shape": "1x896x4864",
+        "has_bias": false,
+        "p50_ms": 0.0655680000782013,
+        "achieved_tflops": 0.132935090129397,
+        "achieved_bw_gbps": 133.11078559038805
+      },
+      {
+        "shape": "8x896x4864",
+        "has_bias": false,
+        "p50_ms": 0.050016000866889954,
+        "achieved_tflops": 1.3941599246524465,
+        "achieved_bw_gbps": 176.11260091430256
+      },
+      {
+        "shape": "128x896x4864",
+        "has_bias": false,
+        "p50_ms": 0.09939199686050415,
+        "achieved_tflops": 11.225097585732728,
+        "achieved_bw_gbps": 102.53187703133453
+      },
+      {
+        "shape": "128x4864x896",
+        "has_bias": false,
+        "p50_ms": 0.08870399743318558,
+        "achieved_tflops": 12.577616525572775,
+        "achieved_bw_gbps": 114.88600621044212
+      },
+      {
+        "shape": "1x896x151936",
+        "has_bias": false,
+        "p50_ms": 0.7864959836006165,
+        "achieved_tflops": 0.34618016833797166,
+        "achieved_bw_gbps": 346.56880859345097
+      }
+    ],
+    "sdpa_contiguous": [
+      {
+        "batch_b": 1,
+        "ctx_len": 64,
+        "layout_note": "contiguous [B, H, T, D] (no block-table indirection)",
+        "p50_ms": 0.2617279887199402,
+        "achieved_bw_gbps": 0.13889229110646684
+      },
+      {
+        "batch_b": 1,
+        "ctx_len": 256,
+        "layout_note": "contiguous [B, H, T, D] (no block-table indirection)",
+        "p50_ms": 0.2614719867706299,
+        "achieved_bw_gbps": 0.5149920710937336
+      },
+      {
+        "batch_b": 1,
+        "ctx_len": 1024,
+        "layout_note": "contiguous [B, H, T, D] (no block-table indirection)",
+        "p50_ms": 0.24003200232982635,
+        "achieved_bw_gbps": 2.1991734221949897
+      },
+      {
+        "batch_b": 1,
+        "ctx_len": 2048,
+        "layout_note": "contiguous [B, H, T, D] (no block-table indirection)",
+        "p50_ms": 0.23059199750423431,
+        "achieved_bw_gbps": 4.562864329152097
+      },
+      {
+        "batch_b": 8,
+        "ctx_len": 256,
+        "layout_note": "contiguous [B, H, T, D] (no block-table indirection)",
+        "p50_ms": 0.251583993434906,
+        "achieved_bw_gbps": 4.281862233332915
+      },
+      {
+        "batch_b": 8,
+        "ctx_len": 1024,
+        "layout_note": "contiguous [B, H, T, D] (no block-table indirection)",
+        "p50_ms": 0.6390720009803772,
+        "achieved_bw_gbps": 6.607981563144192
+      }
+    ]
+  },
+  "huggingface_transformers_decode": {
+    "status": "AVAILABLE",
+    "workloads": [
+      {
+        "workload": "hf_transformers_eager_decode_b1_ctx128",
+        "batch_b": 1,
+        "ctx_len": 128,
+        "p50_ms": 25.815100001636893,
+        "tok_per_sec": 38.73701825430045,
+        "notes": "PyTorch eager + HuggingFace DynamicCache (no CUDA Graphs, Python host dispatch)"
+      },
+      {
+        "workload": "hf_transformers_eager_decode_b8_ctx128",
+        "batch_b": 8,
+        "ctx_len": 128,
+        "p50_ms": 24.450649973005056,
+        "tok_per_sec": 327.1896660756449,
+        "notes": "PyTorch eager + HuggingFace DynamicCache (no CUDA Graphs, Python host dispatch)"
+      }
+    ]
+  }
+}
