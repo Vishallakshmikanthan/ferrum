@@ -301,6 +301,20 @@ pub struct PagedGenerationResult {
     pub peak_blocks_used: usize,
 }
 
+/// One sequence slice packed into a continuous-batching ragged iteration step.
+#[derive(Debug, Clone)]
+pub struct PagedBatchEntry<'a> {
+    /// New token IDs to execute for this sequence (`1` for decode, `1..=chunk` for prefill).
+    pub token_ids: &'a [u32],
+    /// Starting logical position in this sequence (`0` for first chunk, `> 0` for suffix/decode).
+    pub start_pos: usize,
+    /// Sequence block table already grown to cover `start_pos + token_ids.len()`.
+    pub block_table: &'a BlockTable,
+    /// Whether to run the LM head and return `[vocab_size]` FP32 logits for this entry's
+    /// final token (`false` skips LM-head compute on intermediate chunked-prefill steps!).
+    pub compute_logits: bool,
+}
+
 /// Shared execution contract for paged KV prefill/decode backends (CPU & CUDA).
 pub trait PagedBackendRunner {
     /// Physical backing paged KV storage pool (`CpuPagedKvPool` or `GpuPagedKvPool`).
@@ -320,6 +334,20 @@ pub trait PagedBackendRunner {
 
     /// Records an optional asynchronous completion fence (real `CudaEvent` on CUDA, `None` on CPU).
     fn record_completion_fence(&self, pool: &Self::Pool) -> Result<Option<SharedFence>>;
+}
+
+/// Batched ragged paged execution contract used by `ferrum-scheduler` (Phase P06) to run
+/// mixed chunked-prefill and variable-length decode sequences in one forward pass.
+pub trait BatchedPagedRunner: PagedBackendRunner {
+    /// Executes all `entries` packed into one ragged forward pass without padding.
+    ///
+    /// Returns one `Option<Vec<f32>>` per entry: `Some(logits)` when `compute_logits == true`,
+    /// or `None` for intermediate prefill chunks.
+    fn forward_paged_batch(
+        &self,
+        entries: &[PagedBatchEntry<'_>],
+        pool: &mut Self::Pool,
+    ) -> Result<Vec<Option<Vec<f32>>>>;
 }
 
 impl PagedBackendRunner for CpuQwen2Engine {
@@ -344,6 +372,16 @@ impl PagedBackendRunner for CpuQwen2Engine {
     }
 }
 
+impl BatchedPagedRunner for CpuQwen2Engine {
+    fn forward_paged_batch(
+        &self,
+        entries: &[PagedBatchEntry<'_>],
+        pool: &mut Self::Pool,
+    ) -> Result<Vec<Option<Vec<f32>>>> {
+        self.forward_paged_batch(entries, pool)
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl PagedBackendRunner for CudaQwen2Engine {
     type Pool = GpuPagedKvPool;
@@ -364,6 +402,17 @@ impl PagedBackendRunner for CudaQwen2Engine {
 
     fn record_completion_fence(&self, pool: &Self::Pool) -> Result<Option<SharedFence>> {
         Ok(Some(self.record_kv_fence(pool)?))
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl BatchedPagedRunner for CudaQwen2Engine {
+    fn forward_paged_batch(
+        &self,
+        entries: &[PagedBatchEntry<'_>],
+        pool: &mut Self::Pool,
+    ) -> Result<Vec<Option<Vec<f32>>>> {
+        self.forward_paged_batch(entries, pool)
     }
 }
 

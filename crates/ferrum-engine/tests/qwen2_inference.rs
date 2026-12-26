@@ -565,3 +565,199 @@ fn paged_prefix_cached_generation_matches_contiguous_isolates_tenants_and_cleans
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ragged_batched_paged_forward_matches_single_seq_on_cpu_and_cuda() {
+    use ferrum_engine::PagedBatchEntry;
+    use ferrum_kv::{BlockAllocator, BlockTable};
+
+    let dir = temp_model_dir("qwen2_p06_ragged_batch");
+    let cfg = tiny_test_qwen2_config();
+    write_synthetic_qwen2_checkpoint(&dir, &cfg, DType::F32, 6061).expect("write fixture");
+
+    let weights = load_qwen2_weights(&dir, &cfg, WeightLoadDType::F32).expect("load weights");
+    let cpu = CpuQwen2Engine::from_weights(&weights).expect("cpu engine");
+
+    // 3 sequences running simultaneously in mixed chunked-prefill + decode steps:
+    //   Seq 0: prompt [1,2,3,4,5,6,7] split into chunk1=[1,2,3,4] (no logits) + chunk2=[5,6,7] (logits!)
+    //   Seq 1: prompt [8,9,10,11,12] prefilled beforehand, then 1-token decode [13] (logits!)
+    //   Seq 2: prompt [14,15,16] single-chunk prefill (logits!)
+    let s0_full = [1u32, 2, 3, 4, 5, 6, 7];
+    let s1_pre = [8u32, 9, 10, 11, 12];
+    let s1_dec = [13u32];
+    let s2_full = [14u32, 15, 16];
+
+    // Single-sequence contiguous references
+    let mut c0 = cpu.create_kv_cache(32).expect("c0");
+    let exp_s0 = cpu.forward_prefill(&s0_full, &mut c0).expect("ref s0");
+    let mut c1 = cpu.create_kv_cache(32).expect("c1");
+    let _ = cpu.forward_prefill(&s1_pre, &mut c1).expect("ref s1 pre");
+    let exp_s1 = cpu.forward_decode(s1_dec[0], &mut c1).expect("ref s1 dec");
+    let mut c2 = cpu.create_kv_cache(32).expect("c2");
+    let exp_s2 = cpu.forward_prefill(&s2_full, &mut c2).expect("ref s2");
+
+    // CPU ragged batched execution across shared paged pool (block_size = 3)
+    let mut alloc = BlockAllocator::new(24, 3).expect("alloc");
+    let mut pool = cpu.create_paged_kv_pool(24, 3).expect("pool");
+    let mut t0 = BlockTable::new(3).expect("t0");
+    let mut t1 = BlockTable::new(3).expect("t1");
+    let mut t2 = BlockTable::new(3).expect("t2");
+
+    // Step 1: Prefill Seq 1 [8..12] + Chunk 1 of Seq 0 [1..4] (compute_logits = false!)
+    alloc.append_tokens_plan(&mut t0, 4).expect("t0 c1");
+    alloc
+        .append_tokens_plan(&mut t1, s1_pre.len())
+        .expect("t1 pre");
+    let out1 = cpu
+        .forward_paged_batch(
+            &[
+                PagedBatchEntry {
+                    token_ids: &s0_full[..4],
+                    start_pos: 0,
+                    block_table: &t0,
+                    compute_logits: false,
+                },
+                PagedBatchEntry {
+                    token_ids: &s1_pre,
+                    start_pos: 0,
+                    block_table: &t1,
+                    compute_logits: true,
+                },
+            ],
+            &mut pool,
+        )
+        .expect("cpu batch step 1");
+    assert!(out1[0].is_none(), "intermediate chunk must skip LM head");
+    assert!(out1[1].is_some());
+
+    // Step 2: Mixed batch -> Seq 0 Chunk 2 [5,6,7] + Seq 1 decode [13] + Seq 2 full prefill [14,15,16]!
+    alloc.append_tokens_plan(&mut t0, 3).expect("t0 c2");
+    alloc.append_tokens_plan(&mut t1, 1).expect("t1 dec");
+    alloc
+        .append_tokens_plan(&mut t2, s2_full.len())
+        .expect("t2 full");
+    let out2 = cpu
+        .forward_paged_batch(
+            &[
+                PagedBatchEntry {
+                    token_ids: &s0_full[4..],
+                    start_pos: 4,
+                    block_table: &t0,
+                    compute_logits: true,
+                },
+                PagedBatchEntry {
+                    token_ids: &s1_dec,
+                    start_pos: s1_pre.len(),
+                    block_table: &t1,
+                    compute_logits: true,
+                },
+                PagedBatchEntry {
+                    token_ids: &s2_full,
+                    start_pos: 0,
+                    block_table: &t2,
+                    compute_logits: true,
+                },
+            ],
+            &mut pool,
+        )
+        .expect("cpu batch step 2");
+
+    for (name, got, exp) in [
+        ("cpu_s0_chunked", out2[0].as_ref().expect("s0"), &exp_s0),
+        ("cpu_s1_decode", out2[1].as_ref().expect("s1"), &exp_s1),
+        ("cpu_s2_prefill", out2[2].as_ref().expect("s2"), &exp_s2),
+    ] {
+        let diff = max_abs_diff(got, exp);
+        assert!(diff < 1e-5, "{name} max diff {diff} exceeded 1e-5");
+    }
+
+    // Repeat identical mixed ragged batch verification on CUDA across F32 & BF16!
+    #[cfg(feature = "cuda")]
+    {
+        for (dtype, tol) in [(DType::F32, 1e-4_f32), (DType::Bf16, 2.5e-2_f32)] {
+            let gpu = CudaQwen2Engine::from_weights(&weights, 0, dtype).expect("gpu engine");
+            let mut g_alloc = BlockAllocator::new(24, 3).expect("g_alloc");
+            let mut g_pool = gpu.create_paged_kv_pool(24, 3).expect("g_pool");
+            let mut gt0 = BlockTable::new(3).expect("gt0");
+            let mut gt1 = BlockTable::new(3).expect("gt1");
+            let mut gt2 = BlockTable::new(3).expect("gt2");
+
+            // Step 1: pure intermediate chunk test (`compute_logits = false` for ALL entries -> skips LM head!)
+            g_alloc.append_tokens_plan(&mut gt0, 4).expect("gt0 c1");
+            let g_out0 = gpu
+                .forward_paged_batch(
+                    &[PagedBatchEntry {
+                        token_ids: &s0_full[..4],
+                        start_pos: 0,
+                        block_table: &gt0,
+                        compute_logits: false,
+                    }],
+                    &mut g_pool,
+                )
+                .expect("gpu chunk-only step");
+            assert!(g_out0[0].is_none());
+
+            // Step 1b: prefill Seq 1
+            g_alloc
+                .append_tokens_plan(&mut gt1, s1_pre.len())
+                .expect("gt1 pre");
+            let _ = gpu
+                .forward_paged_batch(
+                    &[PagedBatchEntry {
+                        token_ids: &s1_pre,
+                        start_pos: 0,
+                        block_table: &gt1,
+                        compute_logits: false,
+                    }],
+                    &mut g_pool,
+                )
+                .expect("gpu s1 pre");
+
+            // Step 2: Mixed chunk2 + decode + fresh prefill in ONE ragged GPU pass!
+            g_alloc.append_tokens_plan(&mut gt0, 3).expect("gt0 c2");
+            g_alloc.append_tokens_plan(&mut gt1, 1).expect("gt1 dec");
+            g_alloc
+                .append_tokens_plan(&mut gt2, s2_full.len())
+                .expect("gt2 full");
+            let g_out2 = gpu
+                .forward_paged_batch(
+                    &[
+                        PagedBatchEntry {
+                            token_ids: &s0_full[4..],
+                            start_pos: 4,
+                            block_table: &gt0,
+                            compute_logits: true,
+                        },
+                        PagedBatchEntry {
+                            token_ids: &s1_dec,
+                            start_pos: s1_pre.len(),
+                            block_table: &gt1,
+                            compute_logits: true,
+                        },
+                        PagedBatchEntry {
+                            token_ids: &s2_full,
+                            start_pos: 0,
+                            block_table: &gt2,
+                            compute_logits: true,
+                        },
+                    ],
+                    &mut g_pool,
+                )
+                .expect("gpu mixed ragged step");
+
+            for (name, got, exp) in [
+                ("gpu_s0_chunked", g_out2[0].as_ref().expect("s0"), &exp_s0),
+                ("gpu_s1_decode", g_out2[1].as_ref().expect("s1"), &exp_s1),
+                ("gpu_s2_prefill", g_out2[2].as_ref().expect("s2"), &exp_s2),
+            ] {
+                let diff = max_abs_diff(got, exp);
+                assert!(
+                    diff < tol,
+                    "{name} ({dtype}) max diff {diff} exceeded {tol}"
+                );
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

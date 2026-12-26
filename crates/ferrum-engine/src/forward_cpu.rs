@@ -7,6 +7,7 @@ use ferrum_core::{FerrumError, Result};
 use ferrum_kv::BlockTable;
 use ferrum_model::{Qwen2Config, Qwen2Weights};
 
+use crate::generate::PagedBatchEntry;
 use crate::kv_cache::CpuKvCache;
 use crate::paged_kv::CpuPagedKvPool;
 
@@ -362,6 +363,327 @@ impl CpuQwen2Engine {
             vocab_size,
         );
         Ok(last_token_logits)
+    }
+
+    /// Executes a packed ragged batch of variable-length prefill chunks and decode tokens
+    /// against `pool` in one Transformer pass (Phase P06 CPU reference).
+    pub fn forward_paged_batch(
+        &self,
+        entries: &[PagedBatchEntry<'_>],
+        pool: &mut CpuPagedKvPool,
+    ) -> Result<Vec<Option<Vec<f32>>>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let hidden = self.config.hidden_size;
+        let inter = self.config.intermediate_size;
+        let h_q = self.config.num_attention_heads;
+        let h_kv = self.config.num_key_value_heads;
+        let head_dim = self.config.head_dim();
+        let q_dim = self.config.q_dim();
+        let kv_dim = self.config.kv_dim();
+        let vocab_size = self.config.vocab_size;
+
+        // Validate every entry and pack flat token_ids, positions, and per-sequence spans.
+        let mut flat_tokens = Vec::new();
+        let mut flat_positions = Vec::new();
+        let mut seq_spans: Vec<(usize, usize, usize, Vec<u32>, bool)> =
+            Vec::with_capacity(entries.len());
+
+        for entry in entries {
+            if entry.token_ids.is_empty() {
+                return Err(FerrumError::invalid_input(
+                    "CPU paged batch entry must contain at least one token",
+                ));
+            }
+            if entry.block_table.block_size() != pool.block_size() {
+                return Err(FerrumError::InvalidShape {
+                    message: format!(
+                        "BlockTable block_size ({}) != CPU paged pool block_size ({})",
+                        entry.block_table.block_size(),
+                        pool.block_size()
+                    ),
+                });
+            }
+            let seq_len = entry.token_ids.len();
+            let end_pos = entry
+                .start_pos
+                .checked_add(seq_len)
+                .ok_or(FerrumError::Overflow {
+                    context: "CPU paged batch end_pos",
+                })?;
+            if end_pos > entry.block_table.num_tokens() {
+                return Err(FerrumError::OutOfBounds {
+                    message: format!(
+                        "CPU paged batch range {}..{end_pos} exceeds BlockTable num_tokens {}",
+                        entry.start_pos,
+                        entry.block_table.num_tokens()
+                    ),
+                });
+            }
+            if end_pos > self.config.max_position_embeddings {
+                return Err(FerrumError::OutOfBounds {
+                    message: format!(
+                        "sequence end {end_pos} exceeds max_position_embeddings {}",
+                        self.config.max_position_embeddings
+                    ),
+                });
+            }
+            for &tok in entry.token_ids {
+                if (tok as usize) >= vocab_size {
+                    return Err(FerrumError::OutOfBounds {
+                        message: format!(
+                            "token ID {tok} out of bounds for vocab_size {vocab_size}"
+                        ),
+                    });
+                }
+            }
+            let block_ids = entry.block_table.physical_block_ids();
+            for &bid in &block_ids {
+                if (bid as usize) >= pool.num_blocks() {
+                    return Err(FerrumError::OutOfBounds {
+                        message: format!(
+                            "BlockTable physical block {bid} out of range for pool num_blocks={}",
+                            pool.num_blocks()
+                        ),
+                    });
+                }
+            }
+
+            let tok_offset = flat_tokens.len();
+            flat_tokens.extend_from_slice(entry.token_ids);
+            for p in entry.start_pos..end_pos {
+                flat_positions.push(u32::try_from(p).map_err(|_| FerrumError::Overflow {
+                    context: "CPU paged batch RoPE position",
+                })?);
+            }
+            seq_spans.push((
+                tok_offset,
+                seq_len,
+                entry.start_pos,
+                block_ids,
+                entry.compute_logits,
+            ));
+        }
+
+        let total_tokens = flat_tokens.len();
+        let mut h = vec![0.0_f32; total_tokens * hidden];
+        for (s, &tok) in flat_tokens.iter().enumerate() {
+            let src = (tok as usize) * hidden;
+            let dst = s * hidden;
+            h[dst..dst + hidden].copy_from_slice(&self.embed_tokens[src..src + hidden]);
+        }
+
+        let mut norm_buf = vec![0.0_f32; total_tokens * hidden];
+        let mut q_shd = vec![0.0_f32; total_tokens * q_dim];
+        let mut k_shd = vec![0.0_f32; total_tokens * kv_dim];
+        let mut v_shd = vec![0.0_f32; total_tokens * kv_dim];
+        let mut q_hsd = vec![0.0_f32; h_q * total_tokens * head_dim];
+        let mut k_hsd = vec![0.0_f32; h_kv * total_tokens * head_dim];
+        let mut v_hsd = vec![0.0_f32; h_kv * total_tokens * head_dim];
+        let mut attn_shd = vec![0.0_f32; total_tokens * q_dim];
+        let mut o_out = vec![0.0_f32; total_tokens * hidden];
+        let mut gate_buf = vec![0.0_f32; total_tokens * inter];
+        let mut up_buf = vec![0.0_f32; total_tokens * inter];
+        let mut mlp_mid = vec![0.0_f32; total_tokens * inter];
+        let mut mlp_out = vec![0.0_f32; total_tokens * hidden];
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            rms_norm_rows(
+                &h,
+                &layer.input_layernorm,
+                &mut norm_buf,
+                total_tokens,
+                hidden,
+                self.config.rms_norm_eps,
+            );
+            linear_nt_into(
+                &norm_buf,
+                &layer.q_proj_weight,
+                Some(&layer.q_proj_bias),
+                &mut q_shd,
+                total_tokens,
+                hidden,
+                q_dim,
+            );
+            linear_nt_into(
+                &norm_buf,
+                &layer.k_proj_weight,
+                Some(&layer.k_proj_bias),
+                &mut k_shd,
+                total_tokens,
+                hidden,
+                kv_dim,
+            );
+            linear_nt_into(
+                &norm_buf,
+                &layer.v_proj_weight,
+                Some(&layer.v_proj_bias),
+                &mut v_shd,
+                total_tokens,
+                hidden,
+                kv_dim,
+            );
+
+            transpose_shd_to_hsd(&q_shd, &mut q_hsd, total_tokens, h_q, head_dim);
+            transpose_shd_to_hsd(&k_shd, &mut k_hsd, total_tokens, h_kv, head_dim);
+            transpose_shd_to_hsd(&v_shd, &mut v_hsd, total_tokens, h_kv, head_dim);
+
+            apply_rope_inplace(
+                &mut q_hsd,
+                h_q,
+                total_tokens,
+                head_dim,
+                &flat_positions,
+                self.config.rope_theta,
+            );
+            apply_rope_inplace(
+                &mut k_hsd,
+                h_kv,
+                total_tokens,
+                head_dim,
+                &flat_positions,
+                self.config.rope_theta,
+            );
+
+            // Scatter K/V for each sequence slice into the shared physical pool.
+            for (entry, &(tok_off, seq_len, start_pos, _, _)) in
+                entries.iter().zip(seq_spans.iter())
+            {
+                let mut k_slice = vec![0.0_f32; h_kv * seq_len * head_dim];
+                let mut v_slice = vec![0.0_f32; h_kv * seq_len * head_dim];
+                for hk in 0..h_kv {
+                    let src = (hk * total_tokens + tok_off) * head_dim;
+                    let dst = (hk * seq_len) * head_dim;
+                    k_slice[dst..dst + seq_len * head_dim]
+                        .copy_from_slice(&k_hsd[src..src + seq_len * head_dim]);
+                    v_slice[dst..dst + seq_len * head_dim]
+                        .copy_from_slice(&v_hsd[src..src + seq_len * head_dim]);
+                }
+                pool.write_layer(
+                    layer_idx,
+                    entry.block_table,
+                    &k_slice,
+                    &v_slice,
+                    start_pos,
+                    seq_len,
+                )?;
+            }
+
+            // Compute paged causal GQA attention per sequence slice directly into packed `attn_shd`.
+            let (k_pool, v_pool) = pool.layer_kv(layer_idx)?;
+            for &(tok_off, seq_len, start_pos, ref block_ids, _) in &seq_spans {
+                let mut q_slice = vec![0.0_f32; h_q * seq_len * head_dim];
+                for hq in 0..h_q {
+                    let src = (hq * total_tokens + tok_off) * head_dim;
+                    let dst = (hq * seq_len) * head_dim;
+                    q_slice[dst..dst + seq_len * head_dim]
+                        .copy_from_slice(&q_hsd[src..src + seq_len * head_dim]);
+                }
+                let out_slice = &mut attn_shd[tok_off * q_dim..(tok_off + seq_len) * q_dim];
+                causal_gqa_attention_from_paged_pool(
+                    &q_slice,
+                    k_pool,
+                    v_pool,
+                    block_ids,
+                    out_slice,
+                    h_q,
+                    h_kv,
+                    seq_len,
+                    head_dim,
+                    pool.block_size(),
+                    start_pos,
+                );
+            }
+
+            linear_nt_into(
+                &attn_shd,
+                &layer.o_proj_weight,
+                None,
+                &mut o_out,
+                total_tokens,
+                q_dim,
+                hidden,
+            );
+            for (dst, &delta) in h.iter_mut().zip(o_out.iter()) {
+                *dst += delta;
+            }
+
+            rms_norm_rows(
+                &h,
+                &layer.post_attention_layernorm,
+                &mut norm_buf,
+                total_tokens,
+                hidden,
+                self.config.rms_norm_eps,
+            );
+            linear_nt_into(
+                &norm_buf,
+                &layer.gate_proj_weight,
+                None,
+                &mut gate_buf,
+                total_tokens,
+                hidden,
+                inter,
+            );
+            linear_nt_into(
+                &norm_buf,
+                &layer.up_proj_weight,
+                None,
+                &mut up_buf,
+                total_tokens,
+                hidden,
+                inter,
+            );
+            for ((dst, &g), &u) in mlp_mid.iter_mut().zip(gate_buf.iter()).zip(up_buf.iter()) {
+                *dst = (g / (1.0_f32 + (-g).exp())) * u;
+            }
+            linear_nt_into(
+                &mlp_mid,
+                &layer.down_proj_weight,
+                None,
+                &mut mlp_out,
+                total_tokens,
+                inter,
+                hidden,
+            );
+            for (dst, &delta) in h.iter_mut().zip(mlp_out.iter()) {
+                *dst += delta;
+            }
+        }
+
+        rms_norm_rows(
+            &h,
+            &self.final_norm,
+            &mut norm_buf,
+            total_tokens,
+            hidden,
+            self.config.rms_norm_eps,
+        );
+
+        let lm_weight = self.lm_head.as_deref().unwrap_or(&self.embed_tokens);
+        let mut results = Vec::with_capacity(entries.len());
+        for &(tok_off, seq_len, _, _, compute_logits) in &seq_spans {
+            if compute_logits {
+                let last_row = tok_off + seq_len - 1;
+                let last_hidden = &norm_buf[last_row * hidden..(last_row + 1) * hidden];
+                let mut logits = vec![0.0_f32; vocab_size];
+                linear_nt_into(
+                    last_hidden,
+                    lm_weight,
+                    None,
+                    &mut logits,
+                    1,
+                    hidden,
+                    vocab_size,
+                );
+                results.push(Some(logits));
+            } else {
+                results.push(None);
+            }
+        }
+        Ok(results)
     }
 
     /// Runs prompt prefill over `token_ids`, populating `cache` and returning the last
