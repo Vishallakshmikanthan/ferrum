@@ -141,7 +141,10 @@ name = "ferrum-cuda"
 version = "0.1.0"
 dependencies = [
  "ferrum-core",
+ "ferrum-tensor",
  "libloading",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

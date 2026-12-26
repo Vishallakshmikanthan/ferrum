@@ -1,6 +1,6 @@
 [package]
 name = "ferrum-cuda"
-description = "CUDA Driver API boundary and runtime hardware probe for FERRUM."
+description = "CUDA Driver API execution layer, custom CUBIN kernels, cuBLAS GEMM, memory pool, and hardware probe for FERRUM."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,9 +13,14 @@ workspace = true
 [features]
 # CPU-only by default so `cargo test --workspace` works without CUDA or an NVIDIA GPU.
 default = []
-# Enables dynamic runtime loading of the CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`).
+# Enables dynamic CUDA Driver API / cuBLAS loading and custom CUDA kernel compilation via build.rs.
 cuda = ["dep:libloading"]
 
 [dependencies]
 ferrum-core.workspace = true
 libloading = { workspace = true, optional = true }
+
+[dev-dependencies]
+ferrum-tensor = { path = "../ferrum-tensor" }
+serde.workspace = true
+serde_json.workspace = true
