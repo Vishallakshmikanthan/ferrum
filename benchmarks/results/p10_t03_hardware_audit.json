@@ -1,0 +1,147 @@
+{
+  "experiment": "P10-T03 Multi-GPU, NIXL, and NCCL Readiness Audit",
+  "analytical_disclaimer": "ANALYTICAL FIRST-PRINCIPLES EQUATIONS ONLY — NOT MEASURED MULTI-GPU, NCCL, NIXL, OR RDMA HARDWARE BENCHMARKS",
+  "host": {
+    "os": "windows",
+    "arch": "x86_64",
+    "gpus": [
+      {
+        "index": 0,
+        "name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+        "memory_total": "8151 MiB",
+        "compute_cap": "12.0",
+        "driver_version": "616.56"
+      }
+    ],
+    "nccl_available": false,
+    "nccl_probe_detail": "Windows host (NCCL is Linux-only); torch=2.12.0.dev20260408+cu128, cuda_devices=1, nccl=False",
+    "nixl_available": false,
+    "nixl_probe_detail": "Windows host: NVIDIA NIXL / UCX GPUDirect RDMA requires Linux",
+    "rdma_adapter_count": 0,
+    "rdma_probe_detail": "Windows Get-NetAdapterRdma enabled adapters = 0 (no GPUDirect RDMA on WDDM laptop)",
+    "nvlink_or_p2p_available": false
+  },
+  "gates": [
+    {
+      "capability": "two_gpu_deployment",
+      "status": "Blocked",
+      "reason": "Detected 1 NVIDIA GPU(s) on windows; real disaggregated multi-GPU deployment requires >= 2 physical GPUs. Do not fake multi-GPU scaling on 1 GPU."
+    },
+    {
+      "capability": "nixl_integration",
+      "status": "Blocked",
+      "reason": "BLOCKED: OS is `windows` (NVIDIA NIXL requires Linux); only 1 GPU detected (need >= 2); NIXL unavailable (Windows host: NVIDIA NIXL / UCX GPUDirect RDMA requires Linux); no RDMA HCA or multi-GPU NVLink/P2P (Windows Get-NetAdapterRdma enabled adapters = 0 (no GPUDirect RDMA on WDDM laptop))"
+    },
+    {
+      "capability": "nccl_tensor_parallel",
+      "status": "Blocked",
+      "reason": "BLOCKED: OS is `windows` (NVIDIA NCCL is Linux-only); only 1 GPU detected (need >= 2 for TP>=2); NCCL unavailable (Windows host (NCCL is Linux-only); torch=2.12.0.dev20260408+cu128, cuda_devices=1, nccl=False)"
+    }
+  ],
+  "analytical_kv_transfer_estimates": [
+    {
+      "model_name": "Qwen2.5-0.5B-Instruct (BF16, 12 KiB/tok)",
+      "prompt_tokens": 1024,
+      "kv_bytes": 12582912,
+      "link_label": "10 Gbps Ethernet TCP (eff ~1.0 GB/s)",
+      "assumed_effective_gb_per_sec": 1.0,
+      "assumed_rtt_ms": 0.25,
+      "analytical_transfer_ms": 12.833
+    },
+    {
+      "model_name": "Llama-3-8B (BF16, 128 KiB/tok)",
+      "prompt_tokens": 1024,
+      "kv_bytes": 134217728,
+      "link_label": "10 Gbps Ethernet TCP (eff ~1.0 GB/s)",
+      "assumed_effective_gb_per_sec": 1.0,
+      "assumed_rtt_ms": 0.25,
+      "analytical_transfer_ms": 134.468
+    },
+    {
+      "model_name": "Qwen2.5-0.5B-Instruct (BF16, 12 KiB/tok)",
+      "prompt_tokens": 1024,
+      "kv_bytes": 12582912,
+      "link_label": "100 Gbps RoCE v2 RDMA (eff ~11.0 GB/s)",
+      "assumed_effective_gb_per_sec": 11.0,
+      "assumed_rtt_ms": 0.05,
+      "analytical_transfer_ms": 1.194
+    },
+    {
+      "model_name": "Llama-3-8B (BF16, 128 KiB/tok)",
+      "prompt_tokens": 1024,
+      "kv_bytes": 134217728,
+      "link_label": "100 Gbps RoCE v2 RDMA (eff ~11.0 GB/s)",
+      "assumed_effective_gb_per_sec": 11.0,
+      "assumed_rtt_ms": 0.05,
+      "analytical_transfer_ms": 12.252
+    },
+    {
+      "model_name": "Qwen2.5-0.5B-Instruct (BF16, 12 KiB/tok)",
+      "prompt_tokens": 1024,
+      "kv_bytes": 12582912,
+      "link_label": "400 Gbps InfiniBand NDR (eff ~45.0 GB/s)",
+      "assumed_effective_gb_per_sec": 45.0,
+      "assumed_rtt_ms": 0.02,
+      "analytical_transfer_ms": 0.3
+    },
+    {
+      "model_name": "Llama-3-8B (BF16, 128 KiB/tok)",
+      "prompt_tokens": 1024,
+      "kv_bytes": 134217728,
+      "link_label": "400 Gbps InfiniBand NDR (eff ~45.0 GB/s)",
+      "assumed_effective_gb_per_sec": 45.0,
+      "assumed_rtt_ms": 0.02,
+      "analytical_transfer_ms": 3.003
+    },
+    {
+      "model_name": "Qwen2.5-0.5B-Instruct (BF16, 12 KiB/tok)",
+      "prompt_tokens": 1024,
+      "kv_bytes": 12582912,
+      "link_label": "NVLink 4/5 unidirectional (eff ~400.0 GB/s)",
+      "assumed_effective_gb_per_sec": 400.0,
+      "assumed_rtt_ms": 0.01,
+      "analytical_transfer_ms": 0.041
+    },
+    {
+      "model_name": "Llama-3-8B (BF16, 128 KiB/tok)",
+      "prompt_tokens": 1024,
+      "kv_bytes": 134217728,
+      "link_label": "NVLink 4/5 unidirectional (eff ~400.0 GB/s)",
+      "assumed_effective_gb_per_sec": 400.0,
+      "assumed_rtt_ms": 0.01,
+      "analytical_transfer_ms": 0.346
+    }
+  ],
+  "analytical_tp2_estimates": [
+    {
+      "model_name": "Qwen2.5-0.5B-Instruct (L=24, H=896)",
+      "num_layers": 24,
+      "hidden_size": 896,
+      "all_reduces_per_token": 48,
+      "bytes_per_all_reduce_b1": 1792,
+      "interconnect_label": "NVLink (~15 us/collective)",
+      "assumed_latency_per_collective_us": 15.0,
+      "analytical_tax_per_token_ms": 0.72
+    },
+    {
+      "model_name": "Qwen2.5-0.5B-Instruct (L=24, H=896)",
+      "num_layers": 24,
+      "hidden_size": 896,
+      "all_reduces_per_token": 48,
+      "bytes_per_all_reduce_b1": 1792,
+      "interconnect_label": "PCIe / host-staged (~150 us/collective)",
+      "assumed_latency_per_collective_us": 150.0,
+      "analytical_tax_per_token_ms": 7.2
+    },
+    {
+      "model_name": "Llama-3-70B (L=80, H=8192)",
+      "num_layers": 80,
+      "hidden_size": 8192,
+      "all_reduces_per_token": 160,
+      "bytes_per_all_reduce_b1": 16384,
+      "interconnect_label": "NVLink (~18 us/collective)",
+      "assumed_latency_per_collective_us": 18.0,
+      "analytical_tax_per_token_ms": 2.88
+    }
+  ]
+}

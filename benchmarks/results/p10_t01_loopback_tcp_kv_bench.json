@@ -1,0 +1,79 @@
+{
+  "experiment": "P10-T01 Loopback TCP KV Transfer Microbenchmark",
+  "disclaimer": "SINGLE-HOST CPU LOOPBACK TCP (127.0.0.1) FIXTURE MEASUREMENT — NOT GPU RDMA, NVLINK, OR MULTI-GPU HARDWARE",
+  "transport": "TCP 127.0.0.1 (TCP_NODELAY, 2-step versioned handshake + chunked stream + SHA-256 + CpuPagedKvPool import)",
+  "chunk_bytes": 65536,
+  "checksum": "SHA-256 (sha2 0.11.3)",
+  "rows": [
+    {
+      "equivalent_qwen05b_bf16_tokens": 64,
+      "cpu_f32_fixture_tokens": 32,
+      "payload_bytes": 786432,
+      "payload_mib": 0.75,
+      "warmup_iters": 5,
+      "measured_iters": 30,
+      "sha256_only_median_ms": 0.168,
+      "transfer_p50_ms": 0.872,
+      "transfer_p95_ms": 1.045,
+      "transfer_mean_ms": 0.896,
+      "effective_mib_per_sec": 859.8,
+      "effective_gbps": 7.21
+    },
+    {
+      "equivalent_qwen05b_bf16_tokens": 256,
+      "cpu_f32_fixture_tokens": 128,
+      "payload_bytes": 3145728,
+      "payload_mib": 3.0,
+      "warmup_iters": 5,
+      "measured_iters": 30,
+      "sha256_only_median_ms": 0.677,
+      "transfer_p50_ms": 3.916,
+      "transfer_p95_ms": 26.478,
+      "transfer_mean_ms": 6.388,
+      "effective_mib_per_sec": 766.0,
+      "effective_gbps": 6.43
+    },
+    {
+      "equivalent_qwen05b_bf16_tokens": 512,
+      "cpu_f32_fixture_tokens": 256,
+      "payload_bytes": 6291456,
+      "payload_mib": 6.0,
+      "warmup_iters": 5,
+      "measured_iters": 30,
+      "sha256_only_median_ms": 1.425,
+      "transfer_p50_ms": 6.876,
+      "transfer_p95_ms": 23.135,
+      "transfer_mean_ms": 9.454,
+      "effective_mib_per_sec": 872.6,
+      "effective_gbps": 7.32
+    },
+    {
+      "equivalent_qwen05b_bf16_tokens": 1024,
+      "cpu_f32_fixture_tokens": 512,
+      "payload_bytes": 12582912,
+      "payload_mib": 12.0,
+      "warmup_iters": 5,
+      "measured_iters": 30,
+      "sha256_only_median_ms": 2.894,
+      "transfer_p50_ms": 22.233,
+      "transfer_p95_ms": 55.909,
+      "transfer_mean_ms": 26.698,
+      "effective_mib_per_sec": 539.7,
+      "effective_gbps": 4.53
+    },
+    {
+      "equivalent_qwen05b_bf16_tokens": 2048,
+      "cpu_f32_fixture_tokens": 1024,
+      "payload_bytes": 25165824,
+      "payload_mib": 24.0,
+      "warmup_iters": 5,
+      "measured_iters": 30,
+      "sha256_only_median_ms": 5.796,
+      "transfer_p50_ms": 43.138,
+      "transfer_p95_ms": 92.014,
+      "transfer_mean_ms": 48.204,
+      "effective_mib_per_sec": 556.4,
+      "effective_gbps": 4.67
+    }
+  ]
+}

@@ -1,0 +1,191 @@
+{
+  "experiment": "P10-T02 Labeled Multi-Worker Disaggregated Routing & Fault-Recovery Simulation",
+  "simulation_disclaimer": "SYNTHETIC DISCRETE-EVENT SIMULATION ON SINGLE-HOST CPU — NOT REAL MULTI-GPU, NVLINK, OR RDMA HARDWARE MEASUREMENTS",
+  "cluster_topology": "3 Prefill + 3 Decode workers (simulated, N+1 failover headroom)",
+  "trace_unique_requests": 64,
+  "trace_duplicate_idempotent_retries": 4,
+  "trace_seed": 2026,
+  "injected_faults": [
+    {
+      "worker_id": "decode-0",
+      "start_ms": 300,
+      "end_ms": 900
+    },
+    {
+      "worker_id": "prefill-0",
+      "start_ms": 1000,
+      "end_ms": 1500
+    }
+  ],
+  "calibration_source": "Calibrated from FERRUM P07 RTX 5070 Qwen2.5-0.5B-Instruct BF16 single-GPU measurements (p07_t03_cuda_graphs_bench.json: B=1 5.23 ms -> B=8 7.81 ms; 12 KiB/tok KV). Multi-worker & link numbers are MODELED, not measured multi-GPU hardware.",
+  "scenarios": [
+    {
+      "simulation_disclaimer": "SYNTHETIC DISCRETE-EVENT SIMULATION ON SINGLE-HOST CPU — NOT REAL MULTI-GPU, NVLINK, OR RDMA HARDWARE MEASUREMENTS",
+      "policy_name": "RoundRobin",
+      "modeled_link_gbps": 10.0,
+      "total_requests": 68,
+      "succeeded_requests": 68,
+      "failed_requests": 0,
+      "idempotent_dedup_hits": 4,
+      "total_retries": 8,
+      "failovers_recovered": 8,
+      "simulated_prefix_block_hit_rate": 0.2168,
+      "simulated_ttft_p50_ms": 32.054,
+      "simulated_ttft_p95_ms": 37.813,
+      "simulated_tpot_p50_ms": 5.97,
+      "simulated_tpot_p95_ms": 6.71,
+      "simulated_slo_goodput_pct": 87.5,
+      "prefill_worker_request_counts": {
+        "prefill-0": 16,
+        "prefill-1": 25,
+        "prefill-2": 23
+      },
+      "decode_worker_request_counts": {
+        "decode-0": 16,
+        "decode-1": 23,
+        "decode-2": 25
+      },
+      "total_circuit_opens": 6
+    },
+    {
+      "simulation_disclaimer": "SYNTHETIC DISCRETE-EVENT SIMULATION ON SINGLE-HOST CPU — NOT REAL MULTI-GPU, NVLINK, OR RDMA HARDWARE MEASUREMENTS",
+      "policy_name": "LeastLoaded",
+      "modeled_link_gbps": 10.0,
+      "total_requests": 68,
+      "succeeded_requests": 68,
+      "failed_requests": 0,
+      "idempotent_dedup_hits": 4,
+      "total_retries": 5,
+      "failovers_recovered": 5,
+      "simulated_prefix_block_hit_rate": 0.2303,
+      "simulated_ttft_p50_ms": 31.675,
+      "simulated_ttft_p95_ms": 35.821,
+      "simulated_tpot_p50_ms": 5.97,
+      "simulated_tpot_p95_ms": 6.71,
+      "simulated_slo_goodput_pct": 93.75,
+      "prefill_worker_request_counts": {
+        "prefill-0": 10,
+        "prefill-1": 30,
+        "prefill-2": 24
+      },
+      "decode_worker_request_counts": {
+        "decode-0": 16,
+        "decode-1": 23,
+        "decode-2": 25
+      },
+      "total_circuit_opens": 3
+    },
+    {
+      "simulation_disclaimer": "SYNTHETIC DISCRETE-EVENT SIMULATION ON SINGLE-HOST CPU — NOT REAL MULTI-GPU, NVLINK, OR RDMA HARDWARE MEASUREMENTS",
+      "policy_name": "CacheAware",
+      "modeled_link_gbps": 10.0,
+      "total_requests": 68,
+      "succeeded_requests": 68,
+      "failed_requests": 0,
+      "idempotent_dedup_hits": 4,
+      "total_retries": 7,
+      "failovers_recovered": 7,
+      "simulated_prefix_block_hit_rate": 0.569,
+      "simulated_ttft_p50_ms": 12.096,
+      "simulated_ttft_p95_ms": 36.485,
+      "simulated_tpot_p50_ms": 5.97,
+      "simulated_tpot_p95_ms": 6.71,
+      "simulated_slo_goodput_pct": 92.19,
+      "prefill_worker_request_counts": {
+        "prefill-0": 12,
+        "prefill-1": 22,
+        "prefill-2": 30
+      },
+      "decode_worker_request_counts": {
+        "decode-0": 18,
+        "decode-1": 23,
+        "decode-2": 23
+      },
+      "total_circuit_opens": 5
+    },
+    {
+      "simulation_disclaimer": "SYNTHETIC DISCRETE-EVENT SIMULATION ON SINGLE-HOST CPU — NOT REAL MULTI-GPU, NVLINK, OR RDMA HARDWARE MEASUREMENTS",
+      "policy_name": "RoundRobin",
+      "modeled_link_gbps": 200.0,
+      "total_requests": 68,
+      "succeeded_requests": 68,
+      "failed_requests": 0,
+      "idempotent_dedup_hits": 4,
+      "total_retries": 8,
+      "failovers_recovered": 8,
+      "simulated_prefix_block_hit_rate": 0.2168,
+      "simulated_ttft_p50_ms": 28.212,
+      "simulated_ttft_p95_ms": 33.896,
+      "simulated_tpot_p50_ms": 5.97,
+      "simulated_tpot_p95_ms": 6.71,
+      "simulated_slo_goodput_pct": 98.44,
+      "prefill_worker_request_counts": {
+        "prefill-0": 16,
+        "prefill-1": 25,
+        "prefill-2": 23
+      },
+      "decode_worker_request_counts": {
+        "decode-0": 16,
+        "decode-1": 23,
+        "decode-2": 25
+      },
+      "total_circuit_opens": 6
+    },
+    {
+      "simulation_disclaimer": "SYNTHETIC DISCRETE-EVENT SIMULATION ON SINGLE-HOST CPU — NOT REAL MULTI-GPU, NVLINK, OR RDMA HARDWARE MEASUREMENTS",
+      "policy_name": "LeastLoaded",
+      "modeled_link_gbps": 200.0,
+      "total_requests": 68,
+      "succeeded_requests": 68,
+      "failed_requests": 0,
+      "idempotent_dedup_hits": 4,
+      "total_retries": 5,
+      "failovers_recovered": 5,
+      "simulated_prefix_block_hit_rate": 0.2303,
+      "simulated_ttft_p50_ms": 27.87,
+      "simulated_ttft_p95_ms": 32.101,
+      "simulated_tpot_p50_ms": 5.97,
+      "simulated_tpot_p95_ms": 6.34,
+      "simulated_slo_goodput_pct": 100.0,
+      "prefill_worker_request_counts": {
+        "prefill-0": 10,
+        "prefill-1": 30,
+        "prefill-2": 24
+      },
+      "decode_worker_request_counts": {
+        "decode-0": 16,
+        "decode-1": 24,
+        "decode-2": 24
+      },
+      "total_circuit_opens": 3
+    },
+    {
+      "simulation_disclaimer": "SYNTHETIC DISCRETE-EVENT SIMULATION ON SINGLE-HOST CPU — NOT REAL MULTI-GPU, NVLINK, OR RDMA HARDWARE MEASUREMENTS",
+      "policy_name": "CacheAware",
+      "modeled_link_gbps": 200.0,
+      "total_requests": 68,
+      "succeeded_requests": 68,
+      "failed_requests": 0,
+      "idempotent_dedup_hits": 4,
+      "total_retries": 6,
+      "failovers_recovered": 6,
+      "simulated_prefix_block_hit_rate": 0.569,
+      "simulated_ttft_p50_ms": 7.734,
+      "simulated_ttft_p95_ms": 32.528,
+      "simulated_tpot_p50_ms": 5.97,
+      "simulated_tpot_p95_ms": 6.34,
+      "simulated_slo_goodput_pct": 98.44,
+      "prefill_worker_request_counts": {
+        "prefill-0": 12,
+        "prefill-1": 22,
+        "prefill-2": 30
+      },
+      "decode_worker_request_counts": {
+        "decode-0": 17,
+        "decode-1": 26,
+        "decode-2": 21
+      },
+      "total_circuit_opens": 4
+    }
+  ]
+}
