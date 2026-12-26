@@ -59,31 +59,12 @@ This glossary grows with each completed phase. Every acronym and systems term in
 | Shared Memory | SMEM | P02 | Fast on-chip SRAM shared across threads inside one CUDA block. |
 | Stream | `CUstream` | P02 | Ordered FIFO queue of asynchronous GPU copies and kernel launches. |
 | Warp Shuffle | `__shfl_down_sync` | P02 | Register-to-register lane exchange inside a 32-thread warp without touching shared memory. |
-| Byte-Pair Encoding | BPE | P03 | Subword tokenizer merging frequent byte pairs into vocabulary IDs (`Qwen2.5` uses byte-level BPE with 151,936 vocab entries). |
-| Chat Template (ChatML) | — | P03 | Deterministic multi-turn prompt wrapper (`<\|im_start\|>role\ncontent<\|im_end\|>\n`) matching instruction fine-tuning. |
-| Contiguous KV Cache | — | P03 | Fixed-capacity per-layer `[num_kv_heads, max_seq_len, head_dim]` buffer holding past attention Keys and Values in linear memory. |
-| Cosine Similarity | — | P03 | Directional agreement $\frac{a \cdot b}{\|a\|\|b\|}$ between two activation or logit vectors (`1.0` = identical direction). |
-| Decode Phase | — | P03 | Single-token autoregressive generation loop (`S = 1`, memory-bandwidth-bound) reading cached Keys/Values and appending one slot per step. |
-| Decoder-Only Transformer | — | P03 | Autoregressive stack of `L` blocks (Pre-RMSNorm -> Causal Self-Attention + Residual -> Pre-RMSNorm -> SwiGLU MLP + Residual) + final RMSNorm + LM head. |
-| End-of-Sequence Token | EOS | P03 | Special stop token ID (`151645` `<\|im_end\|>` or `151643` `<\|endoftext\|>` in Qwen2.5-Instruct) terminating generation. |
-| Greedy Decoding | — | P03 | Deterministic selection of $\arg\max_v z_v$, breaking exact ties by lowest vocabulary ID. |
-| Language Model Head | LM Head | P03 | Output linear layer projecting `[1, hidden_size]` to `[vocab_size]` next-token logits. |
-| Logit Margin | — | P03 | Gap $z_{(1)} - z_{(2)}$ between top-1 and top-2 logits; determines whether 16-bit rounding can flip greedy argmax. |
-| Mixed-Precision Accumulation | — | P03 | Storing weights/activations in 16-bit (`BF16`/`FP16`) while accumulating GEMMs (`CUBLAS_COMPUTE_32F`), norms, and attention in `FP32`. |
-| Nucleus Sampling (Top-p) | — | P03 | Keeping the smallest set of highest-probability tokens whose cumulative probability reaches `top_p`, renormalizing, and sampling. |
-| Online Softmax | — | P03 | Streaming tiled softmax maintaining running row max $m$ and rescaled sum $l$ so attention runs in $O(1)$ extra VRAM. |
-| Pinned Revision | — | P03 | Immutable 40-character Git commit SHA (`7ae557604adf67be50417f59c2c2f167def9a775`) identifying exact checkpoint bytes and license. |
-| Prefill Phase | — | P03 | Initial parallel forward pass over all prompt tokens (`S = P`, compute-bound) filling the KV cache and emitting the first output token. |
-| Safetensors | — | P03 | Code-free binary tensor container (8-byte header length + UTF-8 JSON tensor table + raw contiguous tensor bytes). |
-| Tied Word Embeddings | — | P03 | Sharing one `[vocab_size, hidden_size]` weight matrix between `embed_tokens` and `lm_head` at zero extra memory cost. |
-| Time Per Output Token | TPOT | P03 | Average latency per decode token generated after the first output token. |
-| Time To First Token | TTFT | P03 | End-to-end latency from prompt submission through prefill and first token sample. |
-| Unit in the Last Place | ULP | P03 | Spacing between adjacent floating-point values at magnitude $|x|$ ($\approx 2^{-7}|x|$ for BF16, $2^{-10}|x|$ for FP16, $2^{-23}|x|$ for FP32). |
 | Byte-Pair Encoding | BPE | P03 | Subword tokenization algorithm merging frequent byte pairs into integer vocabulary IDs (`151,936` entries in Qwen2.5). |
 | Chat Template (ChatML) | — | P03 | Deterministic multi-turn text wrapper (`<\|im_start\|>role\ncontent<\|im_end\|>\n`) matching instruction fine-tuning. |
 | Contiguous KV Cache | — | P03 | Pre-allocated per-layer `[num_kv_heads, max_seq_len, head_dim]` buffer holding past attention Keys and Values (`12 KiB/token` in BF16 for Qwen2.5-0.5B). |
 | Cosine Similarity | — | P03 | Directional vector agreement $\frac{a \cdot b}{\|a\|\|b\|}$ used to compare activations and full-vocabulary logits against HuggingFace Transformers. |
 | Decode Phase | — | P03 | Memory-bandwidth-bound autoregressive loop processing one newly generated token (`S = 1`) per step against the KV cache. |
+| Decoder-Only Transformer | — | P03 | Autoregressive stack of `L` blocks (Pre-RMSNorm -> Causal Self-Attention + Residual -> Pre-RMSNorm -> SwiGLU MLP + Residual) + final RMSNorm + LM head. |
 | End-of-Sequence Token | EOS | P03 | Special stop token ID (`151645` `<\|im_end\|>` or `151643` `<\|endoftext\|>` in Qwen2.5-Instruct) terminating generation cleanly. |
 | Greedy Decoding | — | P03 | Deterministic argmax selection ($\arg\max_v z_v$), breaking exact ties by lowest token ID. |
 | Language Model Head | LM Head | P03 | Final linear projection mapping `[1, hidden_size]` last-token hidden state to `[vocab_size]` unnormalized next-token logits. |
@@ -98,3 +79,18 @@ This glossary grows with each completed phase. Every acronym and systems term in
 | Time Per Output Token | TPOT | P03 | Average latency per generated decode token after the first token (`decode_ms / decode_steps`). |
 | Time To First Token | TTFT | P03 | End-to-end latency from prompt submission through prefill + first sampled token. |
 | Unit in the Last Place | ULP | P03 | Spacing between adjacent representable floats at magnitude $|x|$ (`~|x| * 2^-7` in BF16, `~|x| * 2^-10` in FP16, `~|x| * 2^-23` in FP32). |
+| Atomic File Write | — | P04 | Downloading bytes to a `.part` temporary file, verifying its SHA-256 digest, and renaming into place so crashes never leave corrupt checkpoints. |
+| Backpressure | — | P04 | Bounded channel capacity forcing upstream callers to slow down or receive HTTP `503 Service Unavailable` rather than buffering unbounded memory. |
+| Cancel-on-Drop Guard | — | P04 | RAII struct (`ActiveRequestGuard`) attached to an HTTP future or SSE stream whose `Drop` flips an `AtomicBool` cancel flag and decrements `active_requests` on disconnect. |
+| Concurrency Sweep | — | P04 | Running fixed request batches across increasing simultaneous client counts (`1, 2, ...`) to measure queueing delay, tail latency, and saturation. |
+| Constant-Time Comparison | — | P04 | Byte-wise XOR equality loop comparing API keys without short-circuiting on the first mismatched byte. |
+| Cooperative Streaming Callback | — | P04 | Synchronous per-token callback (`FnMut(TokenEvent) -> StreamControl`) inside `ferrum-engine` delivering live tokens and stopping decode cleanly on cancel. |
+| Latency Percentiles | `p50`/`p95`/`p99` | P04 | Quantiles where 50%, 95%, or 99% of requests finish within the reported latency, revealing tail spikes hidden by averages. |
+| Liveness vs Readiness | `/health` vs `/ready` | P04 | `/health` confirms the HTTP server event loop is alive; `/ready` returns `200` only once model weights and the inference worker are ready (`503` otherwise). |
+| Loopback Interface | `127.0.0.1` / `::1` | P04 | Host-only network interface reachable strictly from the local machine, preventing accidental LAN/WAN GPU exposure. |
+| Offline-First Execution | — | P04 | Running `model inspect`, `run`, and `serve` strictly against local files with zero outbound internet calls. |
+| OpenAI-Compatible Subset | — | P04 | Documented subset of `/v1/models` and `/v1/chat/completions` (`docs/API.md`) rejecting unsupported parameters explicitly with HTTP `400`. |
+| Prometheus Exposition Format | — | P04 | Plain-text telemetry format (`# HELP`, `# TYPE`, counters, gauges) scraped from `GET /metrics`. |
+| Server-Sent Events | SSE | P04 | Unidirectional HTTP streaming protocol (`text/event-stream`) delivering incremental `data: <json>\n\n` chunks ending with `data: [DONE]\n\n`. |
+| Token-Bucket Rate Limiter | — | P04 | Admission control algorithm refilling permits at `rpm / 60` tokens/sec up to burst capacity and returning HTTP `429` + `Retry-After` when empty. |
+| Tokio Async Runtime | — | P04 | Cooperative multi-threaded Rust async executor handling concurrent HTTP/SSE connections without spawning one OS thread per socket. |

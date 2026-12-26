@@ -6,11 +6,13 @@ This index tracks every phase, task lesson, architecture reference, and decision
 - [Cumulative Glossary](GLOSSARY.md)
 - [Cumulative Architecture Map](ARCHITECTURE.md)
 - [Project Status and Phase Gates](../STATUS.md)
+- [Documented OpenAI-Compatible API Subset](../API.md)
 - [Benchmark Manifest](../../benchmarks/MANIFEST.md)
 - [ADR 0001: Workspace Layout and Dynamic CUDA Driver API Probing](../adr/0001-p00-workspace-and-dynamic-cuda-driver-probe.md)
 - [ADR 0002: Tensor Storage Ownership, Contiguous-First Layout, and Backend Trait](../adr/0002-p01-tensor-storage-and-backend-trait.md)
 - [ADR 0003: CUDA Primary Context, Native CUBIN Compilation, Dynamic cuBLAS, and Event-Safe Memory Pool](../adr/0003-p02-cuda-primary-context-cubin-and-memory-pool.md)
 - [ADR 0004: Qwen2 Safetensors Loading, Tiled Online-Softmax GQA Attention, and Mixed-Precision GPU Execution](../adr/0004-p03-qwen2-safetensors-tiled-online-softmax-and-mixed-precision.md)
+- [ADR 0005: Dedicated Inference Worker Thread, Bounded Backpressure Channels, Fail-Closed Security, and Documented OpenAI Subset](../adr/0005-p04-dedicated-worker-bounded-channels-and-openai-subset.md)
 
 ## Progress Table
 
@@ -25,11 +27,13 @@ This index tracks every phase, task lesson, architecture reference, and decision
 | P02 | T02 | CUDA reduction, stable softmax, and RMSNorm kernels | [P02-T02](P02-T02-cuda-reduction-softmax-and-rmsnorm.md) | verified | Passed (approved by owner) |
 | P02 | T03 | CUDA RoPE, fused SiLU-mul, residual add, and cuBLAS GEMM | [P02-T03](P02-T03-cuda-rope-silu-mul-residual-add-and-cublas-gemm.md) | verified | Passed (approved by owner) |
 | P02 | T04 | Pinned buffers, event-safe memory pool, timing, and sanitizer | [P02-T04](P02-T04-pinned-memory-pool-events-timing-and-sanitizer.md) | verified | Passed (approved by owner) |
-| P03 | T01 | Pinned Safetensors weights, tokenizer, and Qwen2 schema | [P03-T01](P03-T01-safetensors-weights-tokenizer-and-qwen2-schema.md) | verified | Passed (awaiting owner review) |
-| P03 | T02 | Qwen2 forward pass (CPU FP32 & GPU FP32/FP16/BF16) | [P03-T02](P03-T02-qwen2-forward-pass-cpu-fp32-and-gpu-fp16-bf16.md) | verified | Passed (awaiting owner review) |
-| P03 | T03 | Prefill, single-token decode, contiguous KV cache, and sampling | [P03-T03](P03-T03-prefill-decode-contiguous-kv-cache-and-sampling.md) | verified | Passed (awaiting owner review) |
-| P03 | T04 | HuggingFace Transformers differential verification & P03 gate | [P03-T04](P03-T04-transformers-differential-verification-and-p03-gate.md) | verified | Passed (awaiting owner review) |
-| P04 | T01–T03 | Usable developer product (CLI, Axum HTTP/SSE, Python SDK) | — | planned | Not started |
+| P03 | T01 | Pinned Safetensors weights, tokenizer, and Qwen2 schema | [P03-T01](P03-T01-safetensors-weights-tokenizer-and-qwen2-schema.md) | verified | Passed (approved by owner) |
+| P03 | T02 | Qwen2 forward pass (CPU FP32 & GPU FP32/FP16/BF16) | [P03-T02](P03-T02-qwen2-forward-pass-cpu-fp32-and-gpu-fp16-bf16.md) | verified | Passed (approved by owner) |
+| P03 | T03 | Prefill, single-token decode, contiguous KV cache, and sampling | [P03-T03](P03-T03-prefill-decode-contiguous-kv-cache-and-sampling.md) | verified | Passed (approved by owner) |
+| P03 | T04 | HuggingFace Transformers differential verification & P03 gate | [P03-T04](P03-T04-transformers-differential-verification-and-p03-gate.md) | verified | Passed (approved by owner) |
+| P04 | T01 | Developer CLI (`doctor`, `model`, `run`, `serve`, `bench`) & offline models | [P04-T01](P04-T01-developer-cli-and-offline-model-management.md) | verified | Passed (awaiting owner review) |
+| P04 | T02 | Axum HTTP/SSE server & documented OpenAI-compatible subset API | [P04-T02](P04-T02-axum-http-sse-openai-subset-api.md) | verified | Passed (awaiting owner review) |
+| P04 | T03 | Bounded channels, timeouts, disconnect cancellation, auth, rate limits & clients | [P04-T03](P04-T03-backpressure-cancellation-auth-rate-limits-and-clients.md) | verified | Passed (awaiting owner review) |
 | P05 | T01–T04 | Paged KV cache and prefix reuse | — | planned | Not started |
 | P06 | T01–T03 | Continuous batching and scheduling | — | planned | Not started |
 | P07 | T01–T04 | Hardware-aware optimization (Nsight, fusion, CUDA Graphs) | — | planned | Not started |
