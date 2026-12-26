@@ -1,17 +1,18 @@
 //! Loaded CUDA CUBIN modules and host-validated kernel launch wrappers.
 //!
-//! Every launcher validates shapes, buffer lengths, block/grid dimensions, and
-//! scalar parameters (`eps`, `rope_theta`) in safe Rust BEFORE calling `cuLaunchKernel`.
+//! Every launcher validates shapes, buffer lengths, dtypes, shared-memory caps,
+//! block/grid dimensions, and scalar parameters (`eps`, `rope_theta`) in safe
+//! Rust BEFORE calling `cuLaunchKernel`.
 
 use std::ffi::{CStr, c_void};
 use std::fmt;
 use std::sync::Arc;
 
-use ferrum_core::{FerrumError, Result};
+use ferrum_core::{DType, FerrumError, Result};
 
 use crate::context::{CudaContext, CudaStream};
 use crate::ffi::{CuFunction, CuModule};
-use crate::memory::DeviceBuffer;
+use crate::memory::{DeviceBuffer, GpuFloatBuffer};
 
 #[cfg(ferrum_cuda_kernels)]
 mod embedded {
@@ -19,6 +20,7 @@ mod embedded {
 }
 
 const DEFAULT_BLOCK_SIZE: u32 = 256;
+const ATTENTION_STATIC_SMEM_BYTES: u32 = (256 + 32) * 4;
 
 /// Returns the `sm_XY` architecture compiled into the embedded CUBINs, if available.
 pub fn compiled_cuda_arch() -> Option<&'static str> {
@@ -32,13 +34,35 @@ pub fn compiled_cuda_arch() -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TypedKernelTriple {
+    f32_fn: CuFunction,
+    f16_fn: CuFunction,
+    bf16_fn: CuFunction,
+}
+
+impl TypedKernelTriple {
+    fn select(self, dtype: DType) -> Result<CuFunction> {
+        match dtype {
+            DType::F32 => Ok(self.f32_fn),
+            DType::F16 => Ok(self.f16_fn),
+            DType::Bf16 => Ok(self.bf16_fn),
+            other => Err(FerrumError::Unsupported {
+                feature: format!("CUDA transformer kernel does not support dtype {other}"),
+            }),
+        }
+    }
+}
+
 /// RAII container owning loaded CUDA modules and resolved kernel handles.
 pub struct CudaKernels {
     ctx: Arc<CudaContext>,
     mod_elementwise: CuModule,
     mod_reductions: CuModule,
     mod_rope: CuModule,
+    mod_transformer: CuModule,
 
+    // P02 core FP32 kernels
     fn_vector_add_f32: CuFunction,
     fn_silu_f32: CuFunction,
     fn_silu_mul_f32: CuFunction,
@@ -46,6 +70,18 @@ pub struct CudaKernels {
     fn_softmax_f32: CuFunction,
     fn_rms_norm_f32: CuFunction,
     fn_rope_f32: CuFunction,
+
+    // P03 typed FP32/FP16/BF16 Transformer kernels
+    fn_embedding: TypedKernelTriple,
+    fn_add_bias_inplace: TypedKernelTriple,
+    fn_add_inplace: TypedKernelTriple,
+    fn_silu_mul: TypedKernelTriple,
+    fn_rms_norm: TypedKernelTriple,
+    fn_rope: TypedKernelTriple,
+    fn_transpose_shd_to_hsd: TypedKernelTriple,
+    fn_kv_cache_append: TypedKernelTriple,
+    fn_causal_gqa_attention: TypedKernelTriple,
+    fn_slice_row: TypedKernelTriple,
 }
 
 // SAFETY: `CUmodule` and `CUfunction` handles belong to `self.ctx` and are immutable
@@ -64,7 +100,7 @@ impl fmt::Debug for CudaKernels {
 }
 
 impl CudaKernels {
-    /// Loads the embedded native CUBIN modules into `ctx` and resolves all P02 kernels.
+    /// Loads the embedded native CUBIN modules into `ctx` and resolves all P02 & P03 kernels.
     pub fn load(ctx: Arc<CudaContext>) -> Result<Self> {
         #[cfg(not(ferrum_cuda_kernels))]
         {
@@ -80,25 +116,27 @@ impl CudaKernels {
             ctx.make_current()?;
             let api = ctx.api();
 
-            let mod_elementwise = api.module_load_data(embedded::ELEMENTWISE_CUBIN)?;
-            let mod_reductions = match api.module_load_data(embedded::REDUCTIONS_CUBIN) {
-                Ok(m) => m,
-                Err(err) => {
-                    // SAFETY: `mod_elementwise` was just loaded and has no running kernels.
-                    let _ = unsafe { api.module_unload(mod_elementwise) };
-                    return Err(err);
+            let mut loaded_modules: Vec<CuModule> = Vec::with_capacity(4);
+            let mut load_mod = |bytes: &[u8]| -> Result<CuModule> {
+                match api.module_load_data(bytes) {
+                    Ok(m) => {
+                        loaded_modules.push(m);
+                        Ok(m)
+                    }
+                    Err(err) => {
+                        for m in loaded_modules.drain(..).rev() {
+                            // SAFETY: Module was just loaded on the active context with no kernels running.
+                            let _ = unsafe { api.module_unload(m) };
+                        }
+                        Err(err)
+                    }
                 }
             };
-            let mod_rope = match api.module_load_data(embedded::ROPE_CUBIN) {
-                Ok(m) => m,
-                Err(err) => {
-                    // SAFETY: Both modules were just loaded and have no running kernels.
-                    let _ = unsafe { api.module_unload(mod_reductions) };
-                    // SAFETY: `mod_elementwise` was just loaded and has no running kernels.
-                    let _ = unsafe { api.module_unload(mod_elementwise) };
-                    return Err(err);
-                }
-            };
+
+            let mod_elementwise = load_mod(embedded::ELEMENTWISE_CUBIN)?;
+            let mod_reductions = load_mod(embedded::REDUCTIONS_CUBIN)?;
+            let mod_rope = load_mod(embedded::ROPE_CUBIN)?;
+            let mod_transformer = load_mod(embedded::TRANSFORMER_CUBIN)?;
 
             let lookup = |module: CuModule, name: &CStr| -> Result<CuFunction> {
                 // SAFETY: `module` is a live `CUmodule` loaded on the active context above.
@@ -113,11 +151,63 @@ impl CudaKernels {
             let fn_rms_norm_f32 = lookup(mod_reductions, c"ferrum_rms_norm_f32")?;
             let fn_rope_f32 = lookup(mod_rope, c"ferrum_rope_f32")?;
 
+            let fn_embedding = TypedKernelTriple {
+                f32_fn: lookup(mod_transformer, c"ferrum_embedding_f32")?,
+                f16_fn: lookup(mod_transformer, c"ferrum_embedding_f16")?,
+                bf16_fn: lookup(mod_transformer, c"ferrum_embedding_bf16")?,
+            };
+            let fn_add_bias_inplace = TypedKernelTriple {
+                f32_fn: lookup(mod_transformer, c"ferrum_add_bias_inplace_f32")?,
+                f16_fn: lookup(mod_transformer, c"ferrum_add_bias_inplace_f16")?,
+                bf16_fn: lookup(mod_transformer, c"ferrum_add_bias_inplace_bf16")?,
+            };
+            let fn_add_inplace = TypedKernelTriple {
+                f32_fn: lookup(mod_transformer, c"ferrum_add_inplace_f32")?,
+                f16_fn: lookup(mod_transformer, c"ferrum_add_inplace_f16")?,
+                bf16_fn: lookup(mod_transformer, c"ferrum_add_inplace_bf16")?,
+            };
+            let fn_silu_mul = TypedKernelTriple {
+                f32_fn: fn_silu_mul_f32,
+                f16_fn: lookup(mod_transformer, c"ferrum_silu_mul_f16")?,
+                bf16_fn: lookup(mod_transformer, c"ferrum_silu_mul_bf16")?,
+            };
+            let fn_rms_norm = TypedKernelTriple {
+                f32_fn: fn_rms_norm_f32,
+                f16_fn: lookup(mod_transformer, c"ferrum_rms_norm_f16")?,
+                bf16_fn: lookup(mod_transformer, c"ferrum_rms_norm_bf16")?,
+            };
+            let fn_rope = TypedKernelTriple {
+                f32_fn: fn_rope_f32,
+                f16_fn: lookup(mod_transformer, c"ferrum_rope_f16")?,
+                bf16_fn: lookup(mod_transformer, c"ferrum_rope_bf16")?,
+            };
+            let fn_transpose_shd_to_hsd = TypedKernelTriple {
+                f32_fn: lookup(mod_transformer, c"ferrum_transpose_shd_to_hsd_f32")?,
+                f16_fn: lookup(mod_transformer, c"ferrum_transpose_shd_to_hsd_f16")?,
+                bf16_fn: lookup(mod_transformer, c"ferrum_transpose_shd_to_hsd_bf16")?,
+            };
+            let fn_kv_cache_append = TypedKernelTriple {
+                f32_fn: lookup(mod_transformer, c"ferrum_kv_cache_append_f32")?,
+                f16_fn: lookup(mod_transformer, c"ferrum_kv_cache_append_f16")?,
+                bf16_fn: lookup(mod_transformer, c"ferrum_kv_cache_append_bf16")?,
+            };
+            let fn_causal_gqa_attention = TypedKernelTriple {
+                f32_fn: lookup(mod_transformer, c"ferrum_causal_gqa_attention_f32")?,
+                f16_fn: lookup(mod_transformer, c"ferrum_causal_gqa_attention_f16")?,
+                bf16_fn: lookup(mod_transformer, c"ferrum_causal_gqa_attention_bf16")?,
+            };
+            let fn_slice_row = TypedKernelTriple {
+                f32_fn: lookup(mod_transformer, c"ferrum_slice_row_f32")?,
+                f16_fn: lookup(mod_transformer, c"ferrum_slice_row_f16")?,
+                bf16_fn: lookup(mod_transformer, c"ferrum_slice_row_bf16")?,
+            };
+
             Ok(Self {
                 ctx,
                 mod_elementwise,
                 mod_reductions,
                 mod_rope,
+                mod_transformer,
                 fn_vector_add_f32,
                 fn_silu_f32,
                 fn_silu_mul_f32,
@@ -125,9 +215,23 @@ impl CudaKernels {
                 fn_softmax_f32,
                 fn_rms_norm_f32,
                 fn_rope_f32,
+                fn_embedding,
+                fn_add_bias_inplace,
+                fn_add_inplace,
+                fn_silu_mul,
+                fn_rms_norm,
+                fn_rope,
+                fn_transpose_shd_to_hsd,
+                fn_kv_cache_append,
+                fn_causal_gqa_attention,
+                fn_slice_row,
             })
         }
     }
+
+    // -----------------------------------------------------------------------
+    // P02 FP32 kernels (preserved untouched for existing tests & benchmarks)
+    // -----------------------------------------------------------------------
 
     /// Launches elementwise vector/residual addition: `out[i] = a[i] + b[i]`.
     pub fn vector_add_f32(
@@ -308,7 +412,6 @@ impl CudaKernels {
                 1,
                 stream,
             )?;
-            // Keep `partials` alive until the second pass completes on `stream`!
             stream.synchronize()?;
             drop(partials);
             final_buf
@@ -407,7 +510,7 @@ impl CudaKernels {
         }
     }
 
-    /// Launches row-wise RMSNorm over `[rows, hidden]` with weight `[hidden]`.
+    /// Launches row-wise FP32 RMSNorm over `[rows, hidden]` with weight `[hidden]`.
     #[allow(clippy::too_many_arguments)]
     pub fn rms_norm_f32(
         &self,
@@ -419,29 +522,7 @@ impl CudaKernels {
         eps: f32,
         stream: &CudaStream,
     ) -> Result<()> {
-        if hidden == 0 {
-            return Err(FerrumError::InvalidShape {
-                message: "rms_norm_f32 requires non-zero hidden size".to_string(),
-            });
-        }
-        if !eps.is_finite() || eps < 0.0 {
-            return Err(FerrumError::invalid_input(format!(
-                "rms_norm_f32 eps must be finite and >= 0.0, got {eps}"
-            )));
-        }
-        let expected = rows.checked_mul(hidden).ok_or(FerrumError::Overflow {
-            context: "rms_norm_f32 rows * hidden",
-        })?;
-        if x.len() != expected || out.len() != expected || weight.len() != hidden {
-            return Err(FerrumError::InvalidShape {
-                message: format!(
-                    "rms_norm_f32 buffer length mismatch for [{rows}, {hidden}]: x={}, weight={}, out={}",
-                    x.len(),
-                    weight.len(),
-                    out.len()
-                ),
-            });
-        }
+        validate_rms_norm_args(rows, hidden, eps, x.len(), weight.len(), out.len())?;
         if rows == 0 {
             return Ok(());
         }
@@ -463,8 +544,8 @@ impl CudaKernels {
         ];
 
         self.ctx.make_current()?;
-        // SAFETY: Parameter layout matches `ferrum_rms_norm_f32(const float*, const float*, float*, unsigned long long, unsigned long long, float)`
-        // in `kernels/cuda/reductions.cu`. Lengths, eps, and grid bounds are validated above.
+        // SAFETY: Parameter layout matches `ferrum_rms_norm_f32` in `kernels/cuda/reductions.cu`.
+        // Lengths, eps, and grid bounds are validated above.
         unsafe {
             self.ctx.api().launch_kernel(
                 self.fn_rms_norm_f32,
@@ -477,7 +558,7 @@ impl CudaKernels {
         }
     }
 
-    /// Launches half-split RoPE on contiguous `[batch, heads, seq_len, head_dim]`.
+    /// Launches half-split FP32 RoPE on contiguous `[batch, heads, seq_len, head_dim]`.
     pub fn rope_f32(
         &self,
         x: &DeviceBuffer<f32>,
@@ -487,45 +568,12 @@ impl CudaKernels {
         rope_theta: f32,
         stream: &CudaStream,
     ) -> Result<()> {
-        let [batch, heads, seq_len, head_dim] = dims;
-        if head_dim == 0 || !head_dim.is_multiple_of(2) {
-            return Err(FerrumError::InvalidShape {
-                message: format!("rope_f32 requires positive even head_dim, got {head_dim}"),
-            });
-        }
-        if !rope_theta.is_finite() || rope_theta <= 0.0 {
-            return Err(FerrumError::invalid_input(format!(
-                "rope_f32 rope_theta must be finite and > 0.0, got {rope_theta}"
-            )));
-        }
-        if positions.len() != seq_len {
-            return Err(FerrumError::InvalidShape {
-                message: format!(
-                    "rope_f32 positions length ({}) must match seq_len ({seq_len})",
-                    positions.len()
-                ),
-            });
-        }
-        let expected = batch
-            .checked_mul(heads)
-            .and_then(|v| v.checked_mul(seq_len))
-            .and_then(|v| v.checked_mul(head_dim))
-            .ok_or(FerrumError::Overflow {
-                context: "rope_f32 element count",
-            })?;
-        if x.len() != expected || out.len() != expected {
-            return Err(FerrumError::InvalidShape {
-                message: format!(
-                    "rope_f32 buffer length mismatch for {dims:?}: x={}, out={}",
-                    x.len(),
-                    out.len()
-                ),
-            });
-        }
+        let expected = validate_rope_args(dims, positions.len(), rope_theta, x.len(), out.len())?;
         if expected == 0 {
             return Ok(());
         }
 
+        let [batch, heads, seq_len, head_dim] = dims;
         let total_pairs = expected / 2;
         let grid_x = checked_grid_1d(total_pairs, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
 
@@ -550,10 +598,701 @@ impl CudaKernels {
 
         self.ctx.make_current()?;
         // SAFETY: Parameter layout matches `ferrum_rope_f32` in `kernels/cuda/rope.cu`.
-        // Shapes, even head_dim, positions length, and grid dims are validated above.
         unsafe {
             self.ctx.api().launch_kernel(
                 self.fn_rope_f32,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // P03 typed FP32 / FP16 / BF16 Transformer kernels (all FP32 accumulation)
+    // -----------------------------------------------------------------------
+
+    /// Token embedding lookup (`out[s, h] = table[token_ids[s], h]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn embedding(
+        &self,
+        table: &GpuFloatBuffer,
+        token_ids: &DeviceBuffer<u32>,
+        out: &mut GpuFloatBuffer,
+        vocab_size: usize,
+        hidden: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(table, &[out])?;
+        let seq_len = token_ids.len();
+        let expected_table = vocab_size
+            .checked_mul(hidden)
+            .ok_or(FerrumError::Overflow {
+                context: "embedding table elements",
+            })?;
+        let expected_out = seq_len.checked_mul(hidden).ok_or(FerrumError::Overflow {
+            context: "embedding output elements",
+        })?;
+        if table.len() != expected_table || out.len() != expected_out {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "embedding buffer mismatch for vocab={vocab_size}, seq={seq_len}, hidden={hidden}: table={}, out={}",
+                    table.len(),
+                    out.len()
+                ),
+            });
+        }
+        if expected_out == 0 {
+            return Ok(());
+        }
+
+        let func = self.fn_embedding.select(dtype)?;
+        let grid_x = checked_grid_1d(expected_out, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
+        let mut table_ptr = table.device_ptr();
+        let mut ids_ptr = token_ids.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut s_u64 = seq_len as u64;
+        let mut h_u64 = hidden as u64;
+        let mut v_u64 = vocab_size as u64;
+        let mut params: [*mut c_void; 6] = [
+            std::ptr::from_mut(&mut table_ptr).cast(),
+            std::ptr::from_mut(&mut ids_ptr).cast(),
+            std::ptr::from_mut(&mut out_ptr).cast(),
+            std::ptr::from_mut(&mut s_u64).cast(),
+            std::ptr::from_mut(&mut h_u64).cast(),
+            std::ptr::from_mut(&mut v_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_embedding_{f32,f16,bf16}` in `transformer.cu`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// In-place 1-D bias broadcast: `data[row, col] += bias[col]`.
+    pub fn add_bias_inplace(
+        &self,
+        data: &mut GpuFloatBuffer,
+        bias: &GpuFloatBuffer,
+        rows: usize,
+        cols: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(data, &[bias])?;
+        if cols == 0 {
+            return Err(FerrumError::InvalidShape {
+                message: "add_bias_inplace requires cols > 0".to_string(),
+            });
+        }
+        let total = rows.checked_mul(cols).ok_or(FerrumError::Overflow {
+            context: "add_bias_inplace rows * cols",
+        })?;
+        if data.len() != total || bias.len() != cols {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "add_bias_inplace mismatch for [{rows}, {cols}]: data={}, bias={}",
+                    data.len(),
+                    bias.len()
+                ),
+            });
+        }
+        if total == 0 {
+            return Ok(());
+        }
+
+        let func = self.fn_add_bias_inplace.select(dtype)?;
+        let grid_x = checked_grid_1d(total, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
+        let mut data_ptr = data.device_ptr();
+        let mut bias_ptr = bias.device_ptr();
+        let mut rows_u64 = rows as u64;
+        let mut cols_u64 = cols as u64;
+        let mut params: [*mut c_void; 4] = [
+            std::ptr::from_mut(&mut data_ptr).cast(),
+            std::ptr::from_mut(&mut bias_ptr).cast(),
+            std::ptr::from_mut(&mut rows_u64).cast(),
+            std::ptr::from_mut(&mut cols_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_add_bias_inplace_{f32,f16,bf16}` in `transformer.cu`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// In-place residual add: `dst[i] += rhs[i]`.
+    pub fn add_inplace(
+        &self,
+        dst: &mut GpuFloatBuffer,
+        rhs: &GpuFloatBuffer,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(dst, &[rhs])?;
+        if dst.len() != rhs.len() {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "add_inplace requires equal lengths, got dst={}, rhs={}",
+                    dst.len(),
+                    rhs.len()
+                ),
+            });
+        }
+        let n = dst.len();
+        if n == 0 {
+            return Ok(());
+        }
+
+        let func = self.fn_add_inplace.select(dtype)?;
+        let grid_x = checked_grid_1d(n, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
+        let mut dst_ptr = dst.device_ptr();
+        let mut rhs_ptr = rhs.device_ptr();
+        let mut n_u64 = n as u64;
+        let mut params: [*mut c_void; 3] = [
+            std::ptr::from_mut(&mut dst_ptr).cast(),
+            std::ptr::from_mut(&mut rhs_ptr).cast(),
+            std::ptr::from_mut(&mut n_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_add_inplace_{f32,f16,bf16}` in `transformer.cu`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Typed fused SwiGLU (`out = silu(gate) * up`) in `F32`, `F16`, or `Bf16`.
+    pub fn silu_mul(
+        &self,
+        gate: &GpuFloatBuffer,
+        up: &GpuFloatBuffer,
+        out: &mut GpuFloatBuffer,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(gate, &[up, out])?;
+        if gate.len() != up.len() || gate.len() != out.len() {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "silu_mul requires equal lengths, got gate={}, up={}, out={}",
+                    gate.len(),
+                    up.len(),
+                    out.len()
+                ),
+            });
+        }
+        let n = gate.len();
+        if n == 0 {
+            return Ok(());
+        }
+
+        let func = self.fn_silu_mul.select(dtype)?;
+        let grid_x = checked_grid_1d(n, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
+        let mut gate_ptr = gate.device_ptr();
+        let mut up_ptr = up.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut n_u64 = n as u64;
+        let mut params: [*mut c_void; 4] = [
+            std::ptr::from_mut(&mut gate_ptr).cast(),
+            std::ptr::from_mut(&mut up_ptr).cast(),
+            std::ptr::from_mut(&mut out_ptr).cast(),
+            std::ptr::from_mut(&mut n_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_silu_mul_{f32,f16,bf16}`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Typed RMSNorm over `[rows, hidden]` with FP32 variance accumulation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm(
+        &self,
+        x: &GpuFloatBuffer,
+        weight: &GpuFloatBuffer,
+        out: &mut GpuFloatBuffer,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(x, &[weight, out])?;
+        validate_rms_norm_args(rows, hidden, eps, x.len(), weight.len(), out.len())?;
+        if rows == 0 {
+            return Ok(());
+        }
+
+        let func = self.fn_rms_norm.select(dtype)?;
+        let grid_x = checked_rows_grid(rows, self.ctx.max_grid_dim_x())?;
+        let mut x_ptr = x.device_ptr();
+        let mut w_ptr = weight.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut rows_u64 = rows as u64;
+        let mut hidden_u64 = hidden as u64;
+        let mut eps_val = eps;
+        let mut params: [*mut c_void; 6] = [
+            std::ptr::from_mut(&mut x_ptr).cast(),
+            std::ptr::from_mut(&mut w_ptr).cast(),
+            std::ptr::from_mut(&mut out_ptr).cast(),
+            std::ptr::from_mut(&mut rows_u64).cast(),
+            std::ptr::from_mut(&mut hidden_u64).cast(),
+            std::ptr::from_mut(&mut eps_val).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_rms_norm_{f32,f16,bf16}`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Typed half-split RoPE on contiguous `[batch, heads, seq_len, head_dim]`.
+    pub fn rope(
+        &self,
+        x: &GpuFloatBuffer,
+        positions: &DeviceBuffer<u32>,
+        out: &mut GpuFloatBuffer,
+        dims: [usize; 4],
+        rope_theta: f32,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(x, &[out])?;
+        let expected = validate_rope_args(dims, positions.len(), rope_theta, x.len(), out.len())?;
+        if expected == 0 {
+            return Ok(());
+        }
+
+        let [batch, heads, seq_len, head_dim] = dims;
+        let func = self.fn_rope.select(dtype)?;
+        let total_pairs = expected / 2;
+        let grid_x = checked_grid_1d(total_pairs, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
+
+        let mut x_ptr = x.device_ptr();
+        let mut pos_ptr = positions.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut b_u64 = batch as u64;
+        let mut h_u64 = heads as u64;
+        let mut s_u64 = seq_len as u64;
+        let mut d_u64 = head_dim as u64;
+        let mut theta_val = rope_theta;
+        let mut params: [*mut c_void; 8] = [
+            std::ptr::from_mut(&mut x_ptr).cast(),
+            std::ptr::from_mut(&mut pos_ptr).cast(),
+            std::ptr::from_mut(&mut out_ptr).cast(),
+            std::ptr::from_mut(&mut b_u64).cast(),
+            std::ptr::from_mut(&mut h_u64).cast(),
+            std::ptr::from_mut(&mut s_u64).cast(),
+            std::ptr::from_mut(&mut d_u64).cast(),
+            std::ptr::from_mut(&mut theta_val).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_rope_{f32,f16,bf16}`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Transposes head-split projections `[seq_len, heads, head_dim] -> [heads, seq_len, head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transpose_shd_to_hsd(
+        &self,
+        src: &GpuFloatBuffer,
+        dst: &mut GpuFloatBuffer,
+        seq_len: usize,
+        heads: usize,
+        head_dim: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(src, &[dst])?;
+        let total = seq_len
+            .checked_mul(heads)
+            .and_then(|v| v.checked_mul(head_dim))
+            .ok_or(FerrumError::Overflow {
+                context: "transpose_shd_to_hsd elements",
+            })?;
+        if src.len() != total || dst.len() != total {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "transpose_shd_to_hsd mismatch for [{seq_len}, {heads}, {head_dim}]: src={}, dst={}",
+                    src.len(),
+                    dst.len()
+                ),
+            });
+        }
+        if total == 0 {
+            return Ok(());
+        }
+
+        let func = self.fn_transpose_shd_to_hsd.select(dtype)?;
+        let grid_x = checked_grid_1d(total, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
+        let mut src_ptr = src.device_ptr();
+        let mut dst_ptr = dst.device_ptr();
+        let mut s_u64 = seq_len as u64;
+        let mut h_u64 = heads as u64;
+        let mut d_u64 = head_dim as u64;
+        let mut params: [*mut c_void; 5] = [
+            std::ptr::from_mut(&mut src_ptr).cast(),
+            std::ptr::from_mut(&mut dst_ptr).cast(),
+            std::ptr::from_mut(&mut s_u64).cast(),
+            std::ptr::from_mut(&mut h_u64).cast(),
+            std::ptr::from_mut(&mut d_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_transpose_shd_to_hsd_{f32,f16,bf16}`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Appends new Keys and Values (`[H_kv, seq_len, D]`) into contiguous cache (`[H_kv, max_seq_len, D]`)
+    /// starting at `start_pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_cache_append(
+        &self,
+        k_src: &GpuFloatBuffer,
+        v_src: &GpuFloatBuffer,
+        k_cache: &mut GpuFloatBuffer,
+        v_cache: &mut GpuFloatBuffer,
+        num_kv_heads: usize,
+        seq_len: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+        start_pos: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(k_src, &[v_src, k_cache, v_cache])?;
+        let end_pos = start_pos
+            .checked_add(seq_len)
+            .ok_or(FerrumError::Overflow {
+                context: "kv_cache_append end_pos",
+            })?;
+        if end_pos > max_seq_len {
+            return Err(FerrumError::OutOfBounds {
+                message: format!(
+                    "kv_cache_append range {start_pos}..{end_pos} exceeds max_seq_len {max_seq_len}"
+                ),
+            });
+        }
+        let src_total = num_kv_heads
+            .checked_mul(seq_len)
+            .and_then(|v| v.checked_mul(head_dim))
+            .ok_or(FerrumError::Overflow {
+                context: "kv_cache_append src elements",
+            })?;
+        let cache_total = num_kv_heads
+            .checked_mul(max_seq_len)
+            .and_then(|v| v.checked_mul(head_dim))
+            .ok_or(FerrumError::Overflow {
+                context: "kv_cache_append cache elements",
+            })?;
+        if k_src.len() != src_total
+            || v_src.len() != src_total
+            || k_cache.len() != cache_total
+            || v_cache.len() != cache_total
+        {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "kv_cache_append buffer mismatch: expected src={src_total}, cache={cache_total}; got k_src={}, v_src={}, k_cache={}, v_cache={}",
+                    k_src.len(),
+                    v_src.len(),
+                    k_cache.len(),
+                    v_cache.len()
+                ),
+            });
+        }
+        if src_total == 0 {
+            return Ok(());
+        }
+
+        let func = self.fn_kv_cache_append.select(dtype)?;
+        let grid_x = checked_grid_1d(src_total, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
+        let mut ks_ptr = k_src.device_ptr();
+        let mut vs_ptr = v_src.device_ptr();
+        let mut kc_ptr = k_cache.device_ptr();
+        let mut vc_ptr = v_cache.device_ptr();
+        let mut hkv_u64 = num_kv_heads as u64;
+        let mut s_u64 = seq_len as u64;
+        let mut d_u64 = head_dim as u64;
+        let mut max_s_u64 = max_seq_len as u64;
+        let mut start_u64 = start_pos as u64;
+        let mut params: [*mut c_void; 9] = [
+            std::ptr::from_mut(&mut ks_ptr).cast(),
+            std::ptr::from_mut(&mut vs_ptr).cast(),
+            std::ptr::from_mut(&mut kc_ptr).cast(),
+            std::ptr::from_mut(&mut vc_ptr).cast(),
+            std::ptr::from_mut(&mut hkv_u64).cast(),
+            std::ptr::from_mut(&mut s_u64).cast(),
+            std::ptr::from_mut(&mut d_u64).cast(),
+            std::ptr::from_mut(&mut max_s_u64).cast(),
+            std::ptr::from_mut(&mut start_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_kv_cache_append_{f32,f16,bf16}`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Tiled online-softmax causal GQA attention reading contiguous KV cache and writing `[s_q, h_q * head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn causal_gqa_attention(
+        &self,
+        q: &GpuFloatBuffer,
+        k_cache: &GpuFloatBuffer,
+        v_cache: &GpuFloatBuffer,
+        out: &mut GpuFloatBuffer,
+        h_q: usize,
+        h_kv: usize,
+        s_q: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+        start_pos: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(q, &[k_cache, v_cache, out])?;
+        if h_q == 0 || h_kv == 0 || !h_q.is_multiple_of(h_kv) {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "causal_gqa_attention invalid GQA head counts: h_q={h_q}, h_kv={h_kv}"
+                ),
+            });
+        }
+        if head_dim == 0 {
+            return Err(FerrumError::InvalidShape {
+                message: "causal_gqa_attention requires head_dim > 0".to_string(),
+            });
+        }
+        let end_pos = start_pos.checked_add(s_q).ok_or(FerrumError::Overflow {
+            context: "causal_gqa_attention end_pos",
+        })?;
+        if end_pos > max_seq_len {
+            return Err(FerrumError::OutOfBounds {
+                message: format!(
+                    "causal_gqa_attention end_pos ({end_pos}) exceeds max_seq_len ({max_seq_len})"
+                ),
+            });
+        }
+        let q_expected = h_q
+            .checked_mul(s_q)
+            .and_then(|v| v.checked_mul(head_dim))
+            .ok_or(FerrumError::Overflow {
+                context: "causal_gqa_attention Q elements",
+            })?;
+        let kv_expected = h_kv
+            .checked_mul(max_seq_len)
+            .and_then(|v| v.checked_mul(head_dim))
+            .ok_or(FerrumError::Overflow {
+                context: "causal_gqa_attention KV cache elements",
+            })?;
+        if q.len() != q_expected
+            || out.len() != q_expected
+            || k_cache.len() != kv_expected
+            || v_cache.len() != kv_expected
+        {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "causal_gqa_attention buffer mismatch: expected q/out={q_expected}, kv={kv_expected}; got q={}, out={}, k={}, v={}",
+                    q.len(),
+                    out.len(),
+                    k_cache.len(),
+                    v_cache.len()
+                ),
+            });
+        }
+        if s_q == 0 {
+            return Ok(());
+        }
+
+        let dyn_smem_usize = head_dim
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or(FerrumError::Overflow {
+                context: "causal_gqa_attention dynamic shared memory",
+            })?;
+        let dyn_smem = u32::try_from(dyn_smem_usize).map_err(|_| FerrumError::Overflow {
+            context: "causal_gqa_attention dynamic shared memory u32",
+        })?;
+        let total_smem =
+            dyn_smem
+                .checked_add(ATTENTION_STATIC_SMEM_BYTES)
+                .ok_or(FerrumError::Overflow {
+                    context: "causal_gqa_attention total shared memory",
+                })?;
+        if total_smem > self.ctx.max_shared_memory_per_block() {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "causal_gqa_attention requires {total_smem} B shared memory, exceeding device limit {} B",
+                    self.ctx.max_shared_memory_per_block()
+                ),
+            });
+        }
+
+        let grid_x = checked_rows_grid(s_q, self.ctx.max_grid_dim_x())?;
+        let grid_y = u32::try_from(h_q).map_err(|_| FerrumError::Overflow {
+            context: "causal_gqa_attention grid_y",
+        })?;
+        if grid_y > self.ctx.max_grid_dim_y() {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "h_q ({grid_y}) exceeds device MAX_GRID_DIM_Y ({})",
+                    self.ctx.max_grid_dim_y()
+                ),
+            });
+        }
+
+        let func = self.fn_causal_gqa_attention.select(dtype)?;
+        let mut q_ptr = q.device_ptr();
+        let mut k_ptr = k_cache.device_ptr();
+        let mut v_ptr = v_cache.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut hq_u64 = h_q as u64;
+        let mut hkv_u64 = h_kv as u64;
+        let mut sq_u64 = s_q as u64;
+        let mut d_u64 = head_dim as u64;
+        let mut max_s_u64 = max_seq_len as u64;
+        let mut start_u64 = start_pos as u64;
+        let mut params: [*mut c_void; 10] = [
+            std::ptr::from_mut(&mut q_ptr).cast(),
+            std::ptr::from_mut(&mut k_ptr).cast(),
+            std::ptr::from_mut(&mut v_ptr).cast(),
+            std::ptr::from_mut(&mut out_ptr).cast(),
+            std::ptr::from_mut(&mut hq_u64).cast(),
+            std::ptr::from_mut(&mut hkv_u64).cast(),
+            std::ptr::from_mut(&mut sq_u64).cast(),
+            std::ptr::from_mut(&mut d_u64).cast(),
+            std::ptr::from_mut(&mut max_s_u64).cast(),
+            std::ptr::from_mut(&mut start_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_causal_gqa_attention_{f32,f16,bf16}` in
+        // `transformer.cu`. Dynamic shared memory (`2 * head_dim * 4 B`), grid limits,
+        // GQA divisibility, and KV cache bounds are validated above.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, grid_y, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                dyn_smem,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Copies row `row_index` out of `[rows, cols]` into `[cols]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn slice_row(
+        &self,
+        src: &GpuFloatBuffer,
+        dst: &mut GpuFloatBuffer,
+        rows: usize,
+        cols: usize,
+        row_index: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(src, &[dst])?;
+        if row_index >= rows {
+            return Err(FerrumError::OutOfBounds {
+                message: format!("slice_row row_index {row_index} out of bounds for rows {rows}"),
+            });
+        }
+        let expected_src = rows.checked_mul(cols).ok_or(FerrumError::Overflow {
+            context: "slice_row src elements",
+        })?;
+        if src.len() != expected_src || dst.len() != cols {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "slice_row mismatch for [{rows}, {cols}]: src={}, dst={}",
+                    src.len(),
+                    dst.len()
+                ),
+            });
+        }
+        if cols == 0 {
+            return Ok(());
+        }
+
+        let func = self.fn_slice_row.select(dtype)?;
+        let grid_x = checked_grid_1d(cols, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
+        let mut src_ptr = src.device_ptr();
+        let mut dst_ptr = dst.device_ptr();
+        let mut row_u64 = row_index as u64;
+        let mut cols_u64 = cols as u64;
+        let mut params: [*mut c_void; 4] = [
+            std::ptr::from_mut(&mut src_ptr).cast(),
+            std::ptr::from_mut(&mut dst_ptr).cast(),
+            std::ptr::from_mut(&mut row_u64).cast(),
+            std::ptr::from_mut(&mut cols_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_slice_row_{f32,f16,bf16}` in `transformer.cu`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
                 [grid_x, 1, 1],
                 [DEFAULT_BLOCK_SIZE, 1, 1],
                 0,
@@ -568,13 +1307,97 @@ impl Drop for CudaKernels {
     fn drop(&mut self) {
         let _ = self.ctx.make_current();
         let _ = self.ctx.synchronize();
-        // SAFETY: All three modules were loaded by `CudaKernels::load` and context is synchronized.
+        // SAFETY: All four modules were loaded by `CudaKernels::load` and context is synchronized.
+        let _ = unsafe { self.ctx.api().module_unload(self.mod_transformer) };
+        // SAFETY: Module owned by `self` and context is synchronized.
         let _ = unsafe { self.ctx.api().module_unload(self.mod_rope) };
         // SAFETY: Module owned by `self` and context is synchronized.
         let _ = unsafe { self.ctx.api().module_unload(self.mod_reductions) };
         // SAFETY: Module owned by `self` and context is synchronized.
         let _ = unsafe { self.ctx.api().module_unload(self.mod_elementwise) };
     }
+}
+
+fn require_matching_dtype(first: &GpuFloatBuffer, rest: &[&GpuFloatBuffer]) -> Result<DType> {
+    let expected = first.dtype();
+    for buf in rest {
+        if buf.dtype() != expected {
+            return Err(FerrumError::DTypeMismatch {
+                expected,
+                actual: buf.dtype(),
+            });
+        }
+    }
+    Ok(expected)
+}
+
+fn validate_rms_norm_args(
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+    x_len: usize,
+    weight_len: usize,
+    out_len: usize,
+) -> Result<()> {
+    if hidden == 0 {
+        return Err(FerrumError::InvalidShape {
+            message: "rms_norm requires non-zero hidden size".to_string(),
+        });
+    }
+    if !eps.is_finite() || eps < 0.0 {
+        return Err(FerrumError::invalid_input(format!(
+            "rms_norm eps must be finite and >= 0.0, got {eps}"
+        )));
+    }
+    let expected = rows.checked_mul(hidden).ok_or(FerrumError::Overflow {
+        context: "rms_norm rows * hidden",
+    })?;
+    if x_len != expected || out_len != expected || weight_len != hidden {
+        return Err(FerrumError::InvalidShape {
+            message: format!(
+                "rms_norm buffer length mismatch for [{rows}, {hidden}]: x={x_len}, weight={weight_len}, out={out_len}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_rope_args(
+    dims: [usize; 4],
+    pos_len: usize,
+    rope_theta: f32,
+    x_len: usize,
+    out_len: usize,
+) -> Result<usize> {
+    let [batch, heads, seq_len, head_dim] = dims;
+    if head_dim == 0 || !head_dim.is_multiple_of(2) {
+        return Err(FerrumError::InvalidShape {
+            message: format!("rope requires positive even head_dim, got {head_dim}"),
+        });
+    }
+    if !rope_theta.is_finite() || rope_theta <= 0.0 {
+        return Err(FerrumError::invalid_input(format!(
+            "rope_theta must be finite and > 0.0, got {rope_theta}"
+        )));
+    }
+    if pos_len != seq_len {
+        return Err(FerrumError::InvalidShape {
+            message: format!("rope positions length ({pos_len}) must match seq_len ({seq_len})"),
+        });
+    }
+    let expected = batch
+        .checked_mul(heads)
+        .and_then(|v| v.checked_mul(seq_len))
+        .and_then(|v| v.checked_mul(head_dim))
+        .ok_or(FerrumError::Overflow {
+            context: "rope element count",
+        })?;
+    if x_len != expected || out_len != expected {
+        return Err(FerrumError::InvalidShape {
+            message: format!("rope buffer length mismatch for {dims:?}: x={x_len}, out={out_len}"),
+        });
+    }
+    Ok(expected)
 }
 
 fn checked_grid_1d(work_items: usize, block_size: u32, max_grid_x: u32) -> Result<u32> {

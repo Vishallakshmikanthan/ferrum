@@ -8,7 +8,8 @@ use std::marker::PhantomData;
 use std::slice;
 use std::sync::Arc;
 
-use ferrum_core::{FerrumError, Result};
+use ferrum_core::{DType, FerrumError, Result};
+use half::{bf16, f16};
 
 use crate::context::{CudaContext, CudaEvent, CudaStream};
 use crate::ffi::{CU_MEMHOSTALLOC_PORTABLE, CuDevicePtr};
@@ -731,4 +732,156 @@ fn checked_element_bytes<T>(len: usize) -> Result<usize> {
         .ok_or(FerrumError::Overflow {
             context: "CUDA buffer byte size calculation",
         })
+}
+
+/// Type-erased RAII GPU buffer holding `F32`, `F16`, or `Bf16` elements in VRAM.
+///
+/// Stores `F16` and `Bf16` as raw IEEE 754 `u16` bit patterns so `ferrum-engine`
+/// can execute the full Transformer graph across `F32`, `F16`, and `Bf16` with zero
+/// `unsafe` code outside `ferrum-cuda`.
+#[derive(Debug)]
+pub enum GpuFloatBuffer {
+    /// 32-bit single-precision floating-point VRAM buffer.
+    F32(DeviceBuffer<f32>),
+    /// 16-bit IEEE half-precision VRAM buffer (`f16` bit patterns).
+    F16(DeviceBuffer<u16>),
+    /// 16-bit bfloat16 VRAM buffer (`bf16` bit patterns).
+    Bf16(DeviceBuffer<u16>),
+}
+
+impl GpuFloatBuffer {
+    /// Allocates a zero-initialized GPU floating-point buffer of `len` elements.
+    pub fn alloc_zeros(
+        ctx: Arc<CudaContext>,
+        dtype: DType,
+        len: usize,
+        stream: &CudaStream,
+    ) -> Result<Self> {
+        match dtype {
+            DType::F32 => Ok(Self::F32(DeviceBuffer::alloc_zeros(ctx, len, stream)?)),
+            DType::F16 => Ok(Self::F16(DeviceBuffer::alloc_zeros(ctx, len, stream)?)),
+            DType::Bf16 => Ok(Self::Bf16(DeviceBuffer::alloc_zeros(ctx, len, stream)?)),
+            other => Err(FerrumError::Unsupported {
+                feature: format!("GpuFloatBuffer does not support non-float dtype {other}"),
+            }),
+        }
+    }
+
+    /// Uploads a host `f32` slice onto GPU VRAM, converting to `dtype` if `F16` or `Bf16`.
+    pub fn from_f32_slice(
+        ctx: Arc<CudaContext>,
+        dtype: DType,
+        data: &[f32],
+        stream: &CudaStream,
+    ) -> Result<Self> {
+        match dtype {
+            DType::F32 => Ok(Self::F32(DeviceBuffer::from_host_slice(ctx, data, stream)?)),
+            DType::F16 => {
+                let bits: Vec<u16> = data.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+                Ok(Self::F16(DeviceBuffer::from_host_slice(
+                    ctx, &bits, stream,
+                )?))
+            }
+            DType::Bf16 => {
+                let bits: Vec<u16> = data.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+                Ok(Self::Bf16(DeviceBuffer::from_host_slice(
+                    ctx, &bits, stream,
+                )?))
+            }
+            other => Err(FerrumError::Unsupported {
+                feature: format!("GpuFloatBuffer does not support non-float dtype {other}"),
+            }),
+        }
+    }
+
+    /// Uploads native host `f16` elements directly to GPU VRAM without rounding.
+    pub fn from_f16_slice(
+        ctx: Arc<CudaContext>,
+        data: &[f16],
+        stream: &CudaStream,
+    ) -> Result<Self> {
+        let bits: Vec<u16> = data.iter().map(|v| v.to_bits()).collect();
+        Ok(Self::F16(DeviceBuffer::from_host_slice(
+            ctx, &bits, stream,
+        )?))
+    }
+
+    /// Uploads native host `bf16` elements directly to GPU VRAM without rounding.
+    pub fn from_bf16_slice(
+        ctx: Arc<CudaContext>,
+        data: &[bf16],
+        stream: &CudaStream,
+    ) -> Result<Self> {
+        let bits: Vec<u16> = data.iter().map(|v| v.to_bits()).collect();
+        Ok(Self::Bf16(DeviceBuffer::from_host_slice(
+            ctx, &bits, stream,
+        )?))
+    }
+
+    /// Downloads GPU elements to host RAM and converts to `Vec<f32>`.
+    pub fn copy_to_host_f32(&self, stream: &CudaStream) -> Result<Vec<f32>> {
+        match self {
+            Self::F32(buf) => buf.copy_to_host_vec(stream),
+            Self::F16(buf) => {
+                let bits = buf.copy_to_host_vec(stream)?;
+                Ok(bits
+                    .into_iter()
+                    .map(|b| f16::from_bits(b).to_f32())
+                    .collect())
+            }
+            Self::Bf16(buf) => {
+                let bits = buf.copy_to_host_vec(stream)?;
+                Ok(bits
+                    .into_iter()
+                    .map(|b| bf16::from_bits(b).to_f32())
+                    .collect())
+            }
+        }
+    }
+
+    /// Returns the floating-point [`DType`] stored in this buffer.
+    pub fn dtype(&self) -> DType {
+        match self {
+            Self::F32(_) => DType::F32,
+            Self::F16(_) => DType::F16,
+            Self::Bf16(_) => DType::Bf16,
+        }
+    }
+
+    /// Returns the number of elements.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::F32(b) => b.len(),
+            Self::F16(b) | Self::Bf16(b) => b.len(),
+        }
+    }
+
+    /// Returns `true` if `len == 0`.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns exact allocated byte size in GPU VRAM.
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::F32(b) => b.byte_len(),
+            Self::F16(b) | Self::Bf16(b) => b.byte_len(),
+        }
+    }
+
+    /// Returns the raw `CUdeviceptr` GPU virtual address.
+    pub fn device_ptr(&self) -> CuDevicePtr {
+        match self {
+            Self::F32(b) => b.device_ptr(),
+            Self::F16(b) | Self::Bf16(b) => b.device_ptr(),
+        }
+    }
+
+    /// Borrows the owning [`CudaContext`].
+    pub fn context(&self) -> &Arc<CudaContext> {
+        match self {
+            Self::F32(b) => b.context(),
+            Self::F16(b) | Self::Bf16(b) => b.context(),
+        }
+    }
 }

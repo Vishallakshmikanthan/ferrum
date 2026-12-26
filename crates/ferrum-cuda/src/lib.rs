@@ -30,7 +30,8 @@ pub use cublas::CuBlasHandle;
 pub use kernels::{CudaKernels, compiled_cuda_arch};
 #[cfg(feature = "cuda")]
 pub use memory::{
-    CudaMemoryPool, DeviceBuffer, POOL_BUCKET_ALIGNMENT, PinnedHostBuffer, PoolStats, PooledBuffer,
+    CudaMemoryPool, DeviceBuffer, GpuFloatBuffer, POOL_BUCKET_ALIGNMENT, PinnedHostBuffer,
+    PoolStats, PooledBuffer,
 };
 pub use probe::{is_cuda_feature_enabled, parse_c_string_buffer, probe_cuda};
 #[cfg(feature = "cuda")]

@@ -13,19 +13,28 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 
-use ferrum_core::{FerrumError, Result};
+use ferrum_core::{DType, FerrumError, Result};
 use libloading::Library;
 
 use crate::context::{CudaContext, CudaStream};
 use crate::ffi::{CuDevicePtr, CuStream};
-use crate::memory::DeviceBuffer;
+use crate::memory::{DeviceBuffer, GpuFloatBuffer};
 
 type CublasHandle = *mut c_void;
 type CublasStatus = c_int;
 type CublasOperation = c_int;
+type CudaDataType = c_int;
+type CublasComputeType = c_int;
+type CublasGemmAlgo = c_int;
 
 const CUBLAS_STATUS_SUCCESS: CublasStatus = 0;
 const CUBLAS_OP_N: CublasOperation = 0;
+const CUBLAS_OP_T: CublasOperation = 1;
+const CUDA_R_32F: CudaDataType = 0;
+const CUDA_R_16F: CudaDataType = 2;
+const CUDA_R_16BF: CudaDataType = 14;
+const CUBLAS_COMPUTE_32F: CublasComputeType = 68;
+const CUBLAS_GEMM_DEFAULT: CublasGemmAlgo = -1;
 
 type CublasCreateV2Fn = unsafe extern "system" fn(handle: *mut CublasHandle) -> CublasStatus;
 type CublasDestroyV2Fn = unsafe extern "system" fn(handle: CublasHandle) -> CublasStatus;
@@ -67,6 +76,27 @@ type CublasSgemmStridedBatchedFn = unsafe extern "system" fn(
     stride_c: c_longlong,
     batch_count: c_int,
 ) -> CublasStatus;
+type CublasGemmExFn = unsafe extern "system" fn(
+    handle: CublasHandle,
+    transa: CublasOperation,
+    transb: CublasOperation,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: *const c_void,
+    a: CuDevicePtr,
+    a_type: CudaDataType,
+    lda: c_int,
+    b: CuDevicePtr,
+    b_type: CudaDataType,
+    ldb: c_int,
+    beta: *const c_void,
+    c: CuDevicePtr,
+    c_type: CudaDataType,
+    ldc: c_int,
+    compute_type: CublasComputeType,
+    algo: CublasGemmAlgo,
+) -> CublasStatus;
 
 /// RAII wrapper around a dynamically loaded `cuBLAS` handle bound to a [`CudaContext`].
 ///
@@ -77,6 +107,7 @@ pub struct CuBlasHandle {
     cublas_set_stream_v2: CublasSetStreamV2Fn,
     cublas_sgemm_v2: CublasSgemmV2Fn,
     cublas_sgemm_strided_batched: CublasSgemmStridedBatchedFn,
+    cublas_gemm_ex: CublasGemmExFn,
     ctx: Arc<CudaContext>,
     _lib: Library,
 }
@@ -107,6 +138,7 @@ impl CuBlasHandle {
         let cublas_sgemm_v2: CublasSgemmV2Fn = load_cublas_symbol(&lib, b"cublasSgemm_v2\0")?;
         let cublas_sgemm_strided_batched: CublasSgemmStridedBatchedFn =
             load_cublas_symbol(&lib, b"cublasSgemmStridedBatched\0")?;
+        let cublas_gemm_ex: CublasGemmExFn = load_cublas_symbol(&lib, b"cublasGemmEx\0")?;
 
         let mut handle: CublasHandle = ptr::null_mut();
         // SAFETY: Primary context is active, `cublas_create_v2` is resolved from `lib`,
@@ -120,6 +152,7 @@ impl CuBlasHandle {
             cublas_set_stream_v2,
             cublas_sgemm_v2,
             cublas_sgemm_strided_batched,
+            cublas_gemm_ex,
             ctx,
             _lib: lib,
         })
@@ -248,6 +281,81 @@ impl CuBlasHandle {
         check_cublas("cublasSgemmStridedBatched", status)
     }
 
+    /// Computes linear projection `Y[M, N] = X[M, K] @ W[N, K]^T` in `F32`, `F16`, or `Bf16`
+    /// with **FP32 accumulation** (`CUBLAS_COMPUTE_32F`) and zero weight transpose copies.
+    ///
+    /// Row-major `W[N, K]` equals column-major `W^T[K, N]` (`lda = K`). Passing
+    /// `transa = CUBLAS_OP_T, transb = CUBLAS_OP_N` computes column-major
+    /// `Y^T[N, M] = W[N, K] * X^T[K, M]`, which equals row-major `Y[M, N]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_nt(
+        &self,
+        x: &GpuFloatBuffer,
+        w: &GpuFloatBuffer,
+        y: &mut GpuFloatBuffer,
+        m: usize,
+        k: usize,
+        n: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = x.dtype();
+        if w.dtype() != dtype {
+            return Err(FerrumError::DTypeMismatch {
+                expected: dtype,
+                actual: w.dtype(),
+            });
+        }
+        if y.dtype() != dtype {
+            return Err(FerrumError::DTypeMismatch {
+                expected: dtype,
+                actual: y.dtype(),
+            });
+        }
+        validate_gemm_buffers(1, m, k, n, x.len(), w.len(), y.len())?;
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+
+        let m_i32 = checked_i32(m, "linear_nt M")?;
+        let k_i32 = checked_i32(k, "linear_nt K")?;
+        let n_i32 = checked_i32(n, "linear_nt N")?;
+        let cuda_dtype = map_cublas_dtype(dtype)?;
+
+        self.bind_stream(stream)?;
+
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        // SAFETY: `W` is row-major `[N, K]` (= col-major `W^T[K, N]`, `lda = K`),
+        // `X` is row-major `[M, K]` (= col-major `X^T[K, M]`, `ldb = K`), and
+        // `Y` is row-major `[M, N]` (= col-major `Y^T[N, M]`, `ldc = N`).
+        // With `CUBLAS_COMPUTE_32F`, `alpha` and `beta` are `const float*`.
+        // All buffer lengths, dtypes, and i32 dims are validated above.
+        let status = unsafe {
+            (self.cublas_gemm_ex)(
+                self.handle,
+                CUBLAS_OP_T,
+                CUBLAS_OP_N,
+                n_i32,
+                m_i32,
+                k_i32,
+                std::ptr::from_ref(&alpha).cast(),
+                w.device_ptr(),
+                cuda_dtype,
+                k_i32,
+                x.device_ptr(),
+                cuda_dtype,
+                k_i32,
+                std::ptr::from_ref(&beta).cast(),
+                y.device_ptr(),
+                cuda_dtype,
+                n_i32,
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        check_cublas("cublasGemmEx", status)
+    }
+
     fn bind_stream(&self, stream: &CudaStream) -> Result<()> {
         self.ctx.make_current()?;
         // SAFETY: `self.handle` and `stream.raw()` are valid live handles on the active context.
@@ -314,6 +422,17 @@ fn checked_i32(val: usize, context: &'static str) -> Result<c_int> {
 
 fn checked_i64(val: usize, context: &'static str) -> Result<c_longlong> {
     c_longlong::try_from(val).map_err(|_| FerrumError::Overflow { context })
+}
+
+fn map_cublas_dtype(dtype: DType) -> Result<CudaDataType> {
+    match dtype {
+        DType::F32 => Ok(CUDA_R_32F),
+        DType::F16 => Ok(CUDA_R_16F),
+        DType::Bf16 => Ok(CUDA_R_16BF),
+        other => Err(FerrumError::Unsupported {
+            feature: format!("cuBLAS GemmEx does not support dtype {other}"),
+        }),
+    }
 }
 
 fn check_cublas(operation: &'static str, status: CublasStatus) -> Result<()> {

@@ -27,6 +27,8 @@ pub struct CudaContext {
     compute_capability: (i32, i32),
     max_threads_per_block: u32,
     max_grid_dim_x: u32,
+    max_grid_dim_y: u32,
+    max_shared_memory_per_block: u32,
 }
 
 // SAFETY: `CudaContext` binds its `CUcontext` explicitly via `make_current()` on
@@ -75,6 +77,17 @@ impl CudaContext {
         .map_err(|_| FerrumError::Internal {
             message: "driver reported negative MAX_GRID_DIM_X".to_string(),
         })?;
+        let max_grid_dim_y = u32::try_from(
+            api.device_attribute(device, DeviceAttribute::MaxGridDimY)?,
+        )
+        .map_err(|_| FerrumError::Internal {
+            message: "driver reported negative MAX_GRID_DIM_Y".to_string(),
+        })?;
+        let max_shared_memory_per_block =
+            u32::try_from(api.device_attribute(device, DeviceAttribute::MaxSharedMemoryPerBlock)?)
+                .map_err(|_| FerrumError::Internal {
+                    message: "driver reported negative MAX_SHARED_MEMORY_PER_BLOCK".to_string(),
+                })?;
 
         let raw_ctx = api.primary_ctx_retain(device)?;
         // SAFETY: `raw_ctx` was just retained via `primary_ctx_retain(device)`.
@@ -92,6 +105,8 @@ impl CudaContext {
             compute_capability: (cc_major, cc_minor),
             max_threads_per_block,
             max_grid_dim_x,
+            max_grid_dim_y,
+            max_shared_memory_per_block,
         }))
     }
 
@@ -159,6 +174,16 @@ impl CudaContext {
     /// Returns the queried `MAX_GRID_DIM_X` limit.
     pub fn max_grid_dim_x(&self) -> u32 {
         self.max_grid_dim_x
+    }
+
+    /// Returns the queried `MAX_GRID_DIM_Y` limit.
+    pub fn max_grid_dim_y(&self) -> u32 {
+        self.max_grid_dim_y
+    }
+
+    /// Returns the queried `MAX_SHARED_MEMORY_PER_BLOCK` limit in bytes.
+    pub fn max_shared_memory_per_block(&self) -> u32 {
+        self.max_shared_memory_per_block
     }
 
     /// Borrows the underlying Driver API table.

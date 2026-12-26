@@ -14,10 +14,11 @@ workspace = true
 # CPU-only by default so `cargo test --workspace` works without CUDA or an NVIDIA GPU.
 default = []
 # Enables dynamic CUDA Driver API / cuBLAS loading and custom CUDA kernel compilation via build.rs.
-cuda = ["dep:libloading"]
+cuda = ["dep:half", "dep:libloading"]
 
 [dependencies]
 ferrum-core.workspace = true
+half = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 
 [dev-dependencies]

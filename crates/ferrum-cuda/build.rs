@@ -15,6 +15,7 @@ const KERNEL_SOURCES: &[(&str, &str)] = &[
     ("ELEMENTWISE_CUBIN", "elementwise.cu"),
     ("REDUCTIONS_CUBIN", "reductions.cu"),
     ("ROPE_CUBIN", "rope.cu"),
+    ("TRANSFORMER_CUBIN", "transformer.cu"),
 ];
 
 fn main() {
