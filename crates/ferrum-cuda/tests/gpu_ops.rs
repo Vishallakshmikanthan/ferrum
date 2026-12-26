@@ -10,7 +10,14 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// Serializes the tests that create a `CuBlasLtHandle`.
+/// Observed on RTX 5070 Laptop (`sm_120`, CUDA 13.5, Windows): when `p07_t02` and `p08_t02`
+/// run in parallel, `cublasLtCreate` in one of them returns `CUBLAS_STATUS_NOT_INITIALIZED`.
+/// Each test passes alone and with `--test-threads=1`. The root cause is NOT yet found (see
+/// docs/STATUS.md known issues). Process-wide create/destroy locks in `cublaslt.rs` did not fix it.
+static CUBLASLT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use ferrum_core::{CudaProbeStatus, DType, FerrumError};
 use ferrum_cuda::{
@@ -1437,6 +1444,9 @@ fn p06_ragged_batched_paged_attention_matches_single_seq_across_mixed_prefill_an
 
 #[test]
 fn p07_t02_fused_ops_splitk_attention_tiled_gemm_and_cublaslt_match_reference() {
+    let _lt_lock = CUBLASLT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ctx = require_live_gpu_ctx();
     let stream = ctx.create_stream().expect("create stream");
     let kernels = CudaKernels::load(Arc::clone(&ctx)).expect("load CUBIN kernels");
@@ -2170,4 +2180,176 @@ fn p07_t03_cuda_graph_capture_replay_fixed_address_and_binding_guard() {
         stream.capture_status().expect("status after abort"),
         StreamCaptureStatus::None
     );
+}
+
+#[test]
+fn p08_t02_fused_w8a16_w4a16_dequant_and_fp8_nvfp4_probe() {
+    let _lt_lock = CUBLASLT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    use ferrum_cuda::{CuBlasLtHandle, DEFAULT_CUBLASLT_WORKSPACE_BYTES};
+    use ferrum_tensor::{QuantizedInt4Matrix, QuantizedInt8Matrix, f16};
+
+    let ctx = require_live_gpu_ctx();
+    let stream = ctx.create_stream().expect("create stream");
+    let kernels = CudaKernels::load(Arc::clone(&ctx)).expect("load CUBIN kernels");
+
+    // Test both vectorized (`K = 128`, multiple of 8 & group_size 64) and non-multiple (`M = 1, 5, 9`)!
+    let k = 128usize;
+    let n = 37usize;
+    let mut w_host = vec![0.0_f32; n * k];
+    let mut b_host = vec![0.0_f32; n];
+    for (i, v) in w_host.iter_mut().enumerate() {
+        *v = ((i as f32) * 0.173).sin() * 0.65;
+    }
+    for (i, v) in b_host.iter_mut().enumerate() {
+        *v = ((i as f32) * 0.091).cos() * 0.2;
+    }
+
+    let q8 = QuantizedInt8Matrix::quantize_f32(&w_host, n, k).expect("q8");
+    let q4 = QuantizedInt4Matrix::quantize_f32(&w_host, n, k, 64).expect("q4");
+    let q4_scales_f16: Vec<u16> = q4
+        .scales()
+        .iter()
+        .map(|&s| f16::from_f32(s).to_bits())
+        .collect();
+    // Exact CPU reference using FP16-rounded scales for W4 so comparison is apples-to-apples.
+    let q4_deq_f16_scale: Vec<f32> = {
+        let mut out = vec![0.0_f32; n * k];
+        let g_per_row = k / 64;
+        for r in 0..n {
+            for c in 0..k {
+                let p = q4.packed()[r * (k / 2) + c / 2];
+                let nib = if c % 2 == 0 { p & 0x0F } else { p >> 4 };
+                let q = (nib as i32) - 8;
+                let s = f16::from_bits(q4_scales_f16[r * g_per_row + c / 64]).to_f32();
+                out[r * k + c] = (q as f32) * s;
+            }
+        }
+        out
+    };
+
+    let d_q8 = DeviceBuffer::from_host_slice(Arc::clone(&ctx), q8.data(), &stream).expect("d_q8");
+    let d_s8 = DeviceBuffer::from_host_slice(Arc::clone(&ctx), q8.scales(), &stream).expect("d_s8");
+    let d_q4 = DeviceBuffer::from_host_slice(Arc::clone(&ctx), q4.packed(), &stream).expect("d_q4");
+    let d_s4 =
+        DeviceBuffer::from_host_slice(Arc::clone(&ctx), &q4_scales_f16, &stream).expect("d_s4");
+
+    for (dtype, atol, rtol) in [
+        (DType::F32, 1e-4_f32, 1e-4_f32),
+        (DType::F16, 2e-2_f32, 2e-2_f32),
+        (DType::Bf16, 6e-2_f32, 4e-2_f32),
+    ] {
+        // 1. Verify dequant_w8 & dequant_w4 match CPU dequantization.
+        let mut d_deq8 =
+            GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, n * k, &stream).expect("deq8");
+        kernels
+            .dequant_w8(&d_q8, &d_s8, &mut d_deq8, n, k, &stream)
+            .expect("launch deq8");
+        let got_deq8 = d_deq8.copy_to_host_f32(&stream).expect("D2H deq8");
+        assert_gpu_close(
+            &format!("dequant_w8_{dtype}"),
+            &got_deq8,
+            &q8.dequantize_f32(),
+            atol,
+            rtol,
+        );
+
+        let mut d_deq4 =
+            GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, n * k, &stream).expect("deq4");
+        kernels
+            .dequant_w4(&d_q4, &d_s4, &mut d_deq4, n, k, 64, &stream)
+            .expect("launch deq4");
+        let got_deq4 = d_deq4.copy_to_host_f32(&stream).expect("D2H deq4");
+        assert_gpu_close(
+            &format!("dequant_w4_{dtype}"),
+            &got_deq4,
+            &q4_deq_f16_scale,
+            atol,
+            rtol,
+        );
+
+        // 2. Verify fused w8a16_linear_nt & w4a16_linear_nt across M = 1, 5, 9 with bias!
+        let d_bias =
+            GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &b_host, &stream).expect("b");
+        for m in [1usize, 5, 9] {
+            let x_host: Vec<f32> = (0..m * k)
+                .map(|i| ((i as f32) * 0.213).cos() * 0.5)
+                .collect();
+            let d_x = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &x_host, &stream)
+                .expect("x");
+
+            let mut d_y8 =
+                GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, m * n, &stream).expect("y8");
+            kernels
+                .w8a16_linear_nt(
+                    &d_x,
+                    &d_q8,
+                    &d_s8,
+                    Some(&d_bias),
+                    &mut d_y8,
+                    m,
+                    k,
+                    n,
+                    &stream,
+                )
+                .expect("w8a16");
+            let got8 = d_y8.copy_to_host_f32(&stream).expect("D2H y8");
+            let exp8 = q8.linear_nt_f32(&x_host, Some(&b_host), m).expect("cpu y8");
+            assert_gpu_close(&format!("w8a16_{dtype}_M{m}"), &got8, &exp8, atol, rtol);
+
+            let mut d_y4 =
+                GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, m * n, &stream).expect("y4");
+            kernels
+                .w4a16_linear_nt(
+                    &d_x,
+                    &d_q4,
+                    &d_s4,
+                    Some(&d_bias),
+                    &mut d_y4,
+                    m,
+                    k,
+                    n,
+                    64,
+                    &stream,
+                )
+                .expect("w4a16");
+            let got4 = d_y4.copy_to_host_f32(&stream).expect("D2H y4");
+            let mut exp4 = vec![0.0_f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut acc = b_host[c];
+                    for i in 0..k {
+                        acc += x_host[r * k + i] * q4_deq_f16_scale[c * k + i];
+                    }
+                    exp4[r * n + c] = acc;
+                }
+            }
+            assert_gpu_close(&format!("w4a16_{dtype}_M{m}"), &got4, &exp4, atol, rtol);
+        }
+    }
+
+    // 3. Live Blackwell FP8 E4M3 & NVFP4 E2M1 cuBLASLt hardware probe (verifies exact arithmetic if supported).
+    let lt = CuBlasLtHandle::new(Arc::clone(&ctx), DEFAULT_CUBLASLT_WORKSPACE_BYTES, &stream)
+        .expect("cuBLASLt");
+    let fp8_probe = lt
+        .probe_fp8_e4m3_gemm(128, 128, 128, 5, &stream)
+        .expect("fp8 probe");
+    if fp8_probe.supported {
+        assert!(
+            fp8_probe.max_abs_err.unwrap_or(999.0) <= 1e-2,
+            "FP8 E4M3 probe error too high: {:?}",
+            fp8_probe
+        );
+    }
+    let nvfp4_probe = lt
+        .probe_nvfp4_e2m1_gemm(128, 128, 128, 5, &stream)
+        .expect("nvfp4 probe");
+    if nvfp4_probe.supported {
+        assert!(
+            nvfp4_probe.max_abs_err.unwrap_or(999.0) <= 1e-2,
+            "NVFP4 E2M1 probe error too high: {:?}",
+            nvfp4_probe
+        );
+    }
 }
