@@ -4,9 +4,11 @@
 //! `F16`) and HuggingFace Transformers oracle has an auditable, zero-`unsafe` reference.
 
 use ferrum_core::{FerrumError, Result};
+use ferrum_kv::BlockTable;
 use ferrum_model::{Qwen2Config, Qwen2Weights};
 
 use crate::kv_cache::CpuKvCache;
+use crate::paged_kv::CpuPagedKvPool;
 
 /// Full per-layer activation trace returned by `forward_with_trace` for differential debugging.
 #[derive(Debug, Clone)]
@@ -105,6 +107,261 @@ impl CpuQwen2Engine {
     /// Allocates a matching contiguous FP32 [`CpuKvCache`] with capacity `max_seq_len`.
     pub fn create_kv_cache(&self, max_seq_len: usize) -> Result<CpuKvCache> {
         CpuKvCache::new(&self.config, max_seq_len)
+    }
+
+    /// Allocates a matching paged FP32 [`CpuPagedKvPool`] with `num_blocks` physical blocks.
+    pub fn create_paged_kv_pool(
+        &self,
+        num_blocks: usize,
+        block_size: usize,
+    ) -> Result<CpuPagedKvPool> {
+        CpuPagedKvPool::new(&self.config, num_blocks, block_size)
+    }
+
+    /// Runs a paged prefill, suffix-prefill, or single-token decode pass over `token_ids`
+    /// starting at `start_pos` against `block_table` and `pool`, returning the final
+    /// token's `[vocab_size]` FP32 logits.
+    pub fn forward_paged(
+        &self,
+        token_ids: &[u32],
+        start_pos: usize,
+        block_table: &BlockTable,
+        pool: &mut CpuPagedKvPool,
+    ) -> Result<Vec<f32>> {
+        if token_ids.is_empty() {
+            return Err(FerrumError::invalid_input(
+                "paged forward pass requires at least one token ID",
+            ));
+        }
+        let seq_len = token_ids.len();
+        let end_pos = start_pos
+            .checked_add(seq_len)
+            .ok_or(FerrumError::Overflow {
+                context: "CPU paged forward end_pos",
+            })?;
+        if end_pos > block_table.num_tokens() {
+            return Err(FerrumError::OutOfBounds {
+                message: format!(
+                    "CPU paged forward range {start_pos}..{end_pos} exceeds BlockTable num_tokens {}",
+                    block_table.num_tokens()
+                ),
+            });
+        }
+        if end_pos > self.config.max_position_embeddings {
+            return Err(FerrumError::OutOfBounds {
+                message: format!(
+                    "sequence end {end_pos} exceeds max_position_embeddings {}",
+                    self.config.max_position_embeddings
+                ),
+            });
+        }
+        let block_ids = block_table.physical_block_ids();
+        for &bid in &block_ids {
+            if (bid as usize) >= pool.num_blocks() {
+                return Err(FerrumError::OutOfBounds {
+                    message: format!(
+                        "BlockTable physical block {bid} out of bounds for pool num_blocks={}",
+                        pool.num_blocks()
+                    ),
+                });
+            }
+        }
+
+        let hidden = self.config.hidden_size;
+        let inter = self.config.intermediate_size;
+        let h_q = self.config.num_attention_heads;
+        let h_kv = self.config.num_key_value_heads;
+        let head_dim = self.config.head_dim();
+        let q_dim = self.config.q_dim();
+        let kv_dim = self.config.kv_dim();
+        let vocab_size = self.config.vocab_size;
+
+        let mut h = vec![0.0_f32; seq_len * hidden];
+        for (s, &tok) in token_ids.iter().enumerate() {
+            let idx = tok as usize;
+            if idx >= vocab_size {
+                return Err(FerrumError::OutOfBounds {
+                    message: format!("token ID {tok} out of bounds for vocab_size {vocab_size}"),
+                });
+            }
+            let src = idx * hidden;
+            let dst = s * hidden;
+            h[dst..dst + hidden].copy_from_slice(&self.embed_tokens[src..src + hidden]);
+        }
+
+        let positions: Vec<u32> = (start_pos..end_pos)
+            .map(|p| {
+                u32::try_from(p).map_err(|_| FerrumError::Overflow {
+                    context: "RoPE position u32 conversion",
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut norm_buf = vec![0.0_f32; seq_len * hidden];
+        let mut q_shd = vec![0.0_f32; seq_len * q_dim];
+        let mut k_shd = vec![0.0_f32; seq_len * kv_dim];
+        let mut v_shd = vec![0.0_f32; seq_len * kv_dim];
+        let mut q_hsd = vec![0.0_f32; h_q * seq_len * head_dim];
+        let mut k_hsd = vec![0.0_f32; h_kv * seq_len * head_dim];
+        let mut v_hsd = vec![0.0_f32; h_kv * seq_len * head_dim];
+        let mut attn_shd = vec![0.0_f32; seq_len * q_dim];
+        let mut o_out = vec![0.0_f32; seq_len * hidden];
+        let mut gate_buf = vec![0.0_f32; seq_len * inter];
+        let mut up_buf = vec![0.0_f32; seq_len * inter];
+        let mut mlp_mid = vec![0.0_f32; seq_len * inter];
+        let mut mlp_out = vec![0.0_f32; seq_len * hidden];
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            rms_norm_rows(
+                &h,
+                &layer.input_layernorm,
+                &mut norm_buf,
+                seq_len,
+                hidden,
+                self.config.rms_norm_eps,
+            );
+            linear_nt_into(
+                &norm_buf,
+                &layer.q_proj_weight,
+                Some(&layer.q_proj_bias),
+                &mut q_shd,
+                seq_len,
+                hidden,
+                q_dim,
+            );
+            linear_nt_into(
+                &norm_buf,
+                &layer.k_proj_weight,
+                Some(&layer.k_proj_bias),
+                &mut k_shd,
+                seq_len,
+                hidden,
+                kv_dim,
+            );
+            linear_nt_into(
+                &norm_buf,
+                &layer.v_proj_weight,
+                Some(&layer.v_proj_bias),
+                &mut v_shd,
+                seq_len,
+                hidden,
+                kv_dim,
+            );
+
+            transpose_shd_to_hsd(&q_shd, &mut q_hsd, seq_len, h_q, head_dim);
+            transpose_shd_to_hsd(&k_shd, &mut k_hsd, seq_len, h_kv, head_dim);
+            transpose_shd_to_hsd(&v_shd, &mut v_hsd, seq_len, h_kv, head_dim);
+
+            apply_rope_inplace(
+                &mut q_hsd,
+                h_q,
+                seq_len,
+                head_dim,
+                &positions,
+                self.config.rope_theta,
+            );
+            apply_rope_inplace(
+                &mut k_hsd,
+                h_kv,
+                seq_len,
+                head_dim,
+                &positions,
+                self.config.rope_theta,
+            );
+
+            pool.write_layer(layer_idx, block_table, &k_hsd, &v_hsd, start_pos, seq_len)?;
+            let (k_pool, v_pool) = pool.layer_kv(layer_idx)?;
+            causal_gqa_attention_from_paged_pool(
+                &q_hsd,
+                k_pool,
+                v_pool,
+                &block_ids,
+                &mut attn_shd,
+                h_q,
+                h_kv,
+                seq_len,
+                head_dim,
+                pool.block_size(),
+                start_pos,
+            );
+
+            linear_nt_into(
+                &attn_shd,
+                &layer.o_proj_weight,
+                None,
+                &mut o_out,
+                seq_len,
+                q_dim,
+                hidden,
+            );
+            for (dst, &delta) in h.iter_mut().zip(o_out.iter()) {
+                *dst += delta;
+            }
+
+            rms_norm_rows(
+                &h,
+                &layer.post_attention_layernorm,
+                &mut norm_buf,
+                seq_len,
+                hidden,
+                self.config.rms_norm_eps,
+            );
+            linear_nt_into(
+                &norm_buf,
+                &layer.gate_proj_weight,
+                None,
+                &mut gate_buf,
+                seq_len,
+                hidden,
+                inter,
+            );
+            linear_nt_into(
+                &norm_buf,
+                &layer.up_proj_weight,
+                None,
+                &mut up_buf,
+                seq_len,
+                hidden,
+                inter,
+            );
+            for ((dst, &g), &u) in mlp_mid.iter_mut().zip(gate_buf.iter()).zip(up_buf.iter()) {
+                *dst = (g / (1.0_f32 + (-g).exp())) * u;
+            }
+            linear_nt_into(
+                &mlp_mid,
+                &layer.down_proj_weight,
+                None,
+                &mut mlp_out,
+                seq_len,
+                inter,
+                hidden,
+            );
+            for (dst, &delta) in h.iter_mut().zip(mlp_out.iter()) {
+                *dst += delta;
+            }
+        }
+
+        rms_norm_rows(
+            &h,
+            &self.final_norm,
+            &mut norm_buf,
+            seq_len,
+            hidden,
+            self.config.rms_norm_eps,
+        );
+        let last_hidden = &norm_buf[(seq_len - 1) * hidden..seq_len * hidden];
+        let lm_weight = self.lm_head.as_deref().unwrap_or(&self.embed_tokens);
+        let mut last_token_logits = vec![0.0_f32; vocab_size];
+        linear_nt_into(
+            last_hidden,
+            lm_weight,
+            None,
+            &mut last_token_logits,
+            1,
+            hidden,
+            vocab_size,
+        );
+        Ok(last_token_logits)
     }
 
     /// Runs prompt prefill over `token_ids`, populating `cache` and returning the last
@@ -547,6 +804,77 @@ fn causal_gqa_attention_from_cache(
                 let prob = unnorm * inv_sum;
                 let v_off = v_head_off + ki * head_dim;
                 let v_vec = &v_cache[v_off..v_off + head_dim];
+                for (o, &vv) in out_vec.iter_mut().zip(v_vec.iter()) {
+                    *o += prob * vv;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn causal_gqa_attention_from_paged_pool(
+    q: &[f32],
+    k_pool: &[f32],
+    v_pool: &[f32],
+    block_ids: &[u32],
+    out_shd: &mut [f32],
+    h_q: usize,
+    h_kv: usize,
+    s_q: usize,
+    head_dim: usize,
+    block_size: usize,
+    start_pos: usize,
+) {
+    let scale = 1.0_f32 / (head_dim as f32).sqrt();
+    let group_size = h_q / h_kv;
+    let max_attended = start_pos + s_q;
+    let mut scores = vec![0.0_f32; max_attended];
+
+    for hq in 0..h_q {
+        let hkv = hq / group_size;
+
+        for qi in 0..s_q {
+            let q_off = (hq * s_q + qi) * head_dim;
+            let q_vec = &q[q_off..q_off + head_dim];
+            let attended_len = start_pos + qi + 1;
+
+            let mut max_score = f32::NEG_INFINITY;
+            for (ki, slot) in scores[..attended_len].iter_mut().enumerate() {
+                let phys_blk = block_ids[ki / block_size] as usize;
+                let blk_off = ki % block_size;
+                let k_off = ((phys_blk * h_kv + hkv) * block_size + blk_off) * head_dim;
+                let k_vec = &k_pool[k_off..k_off + head_dim];
+                let dot: f32 = q_vec
+                    .iter()
+                    .zip(k_vec.iter())
+                    .map(|(&qv, &kv)| qv * kv)
+                    .sum();
+                let scaled = dot * scale;
+                *slot = scaled;
+                if scaled > max_score {
+                    max_score = scaled;
+                }
+            }
+
+            let mut sum_exp = 0.0_f32;
+            for slot in &mut scores[..attended_len] {
+                let e = (*slot - max_score).exp();
+                *slot = e;
+                sum_exp += e;
+            }
+            let inv_sum = 1.0_f32 / sum_exp;
+
+            let out_off = (qi * h_q + hq) * head_dim;
+            let out_vec = &mut out_shd[out_off..out_off + head_dim];
+            out_vec.fill(0.0);
+
+            for (ki, &unnorm) in scores[..attended_len].iter().enumerate() {
+                let prob = unnorm * inv_sum;
+                let phys_blk = block_ids[ki / block_size] as usize;
+                let blk_off = ki % block_size;
+                let v_off = ((phys_blk * h_kv + hkv) * block_size + blk_off) * head_dim;
+                let v_vec = &v_pool[v_off..v_off + head_dim];
                 for (o, &vv) in out_vec.iter_mut().zip(v_vec.iter()) {
                     *o += prob * vv;
                 }

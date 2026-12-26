@@ -17,6 +17,7 @@ cuda = ["dep:ferrum-cuda", "ferrum-cuda/cuda"]
 [dependencies]
 ferrum-core.workspace = true
 ferrum-cuda = { workspace = true, optional = true }
+ferrum-kv.workspace = true
 ferrum-model.workspace = true
 ferrum-tensor.workspace = true
 serde.workspace = true

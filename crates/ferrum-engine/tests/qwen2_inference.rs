@@ -235,3 +235,333 @@ fn real_qwen2_5_schema_tokenizer_and_chat_template_when_local_model_present() {
     assert_eq!(weights.inventory.native_dtype, DType::Bf16);
     assert!(weights.inventory.license_file_present);
 }
+
+#[test]
+fn cpu_paged_prefill_decode_and_cow_fork_match_contiguous_reference() {
+    use ferrum_kv::{BlockAllocator, BlockTable};
+
+    let dir = temp_model_dir("cpu_paged");
+    let cfg = tiny_test_qwen2_config();
+    write_synthetic_qwen2_checkpoint(&dir, &cfg, DType::F32, 31415).expect("write fixture");
+
+    let loaded_cfg = Qwen2Config::from_dir(&dir).expect("config");
+    let weights = load_qwen2_weights(&dir, &loaded_cfg, WeightLoadDType::F32).expect("weights");
+    let engine = CpuQwen2Engine::from_weights(&weights).expect("cpu engine");
+
+    // 7-token prompt with block_size = 3 -> 2 full blocks + 1 partial block (1 token)!
+    let prompt_a = [4u32, 5, 6, 7, 8, 9, 10];
+    let mut contig_a = engine.create_kv_cache(16).expect("contig_a");
+    let exp_logits_a = engine
+        .forward_prefill(&prompt_a, &mut contig_a)
+        .expect("contig prefill a");
+    let exp_decode_a1 = engine
+        .forward_decode(11, &mut contig_a)
+        .expect("contig decode a1");
+
+    // Contiguous branch B sharing first 7 tokens then diverging with token 15.
+    let mut contig_b = engine.create_kv_cache(16).expect("contig_b");
+    let _ = engine
+        .forward_prefill(&prompt_a, &mut contig_b)
+        .expect("contig prefill b");
+    let exp_decode_b1 = engine
+        .forward_decode(15, &mut contig_b)
+        .expect("contig decode b1");
+
+    // Paged pool: allocate & free a couple dummy blocks first so sequence blocks sit at non-zero IDs.
+    let mut alloc = BlockAllocator::new(12, 3).expect("alloc");
+    let dummy0 = alloc.allocate_block().expect("d0");
+    let dummy1 = alloc.allocate_block().expect("d1");
+    let mut pool = engine.create_paged_kv_pool(12, 3).expect("cpu paged pool");
+
+    let mut table_a = BlockTable::new(3).expect("table_a");
+    let plan_p = alloc
+        .append_tokens_plan(&mut table_a, prompt_a.len())
+        .expect("plan prefill");
+    assert!(plan_p.cow_copy.is_none());
+    let got_logits_a = engine
+        .forward_paged(&prompt_a, plan_p.start_pos, &table_a, &mut pool)
+        .expect("paged prefill a");
+    assert!(max_abs_diff(&exp_logits_a, &got_logits_a) <= 1e-5);
+
+    // Fork sequence B before decoding (shares full blocks 0,1 AND partial tail block 2!).
+    let mut table_b = alloc.fork_table(&table_a).expect("fork b");
+
+    // Sequence A decodes token 11 -> MUST trigger CoW on partial tail block 2!
+    let plan_a1 = alloc.append_tokens_plan(&mut table_a, 1).expect("plan a1");
+    let cow = plan_a1
+        .cow_copy
+        .expect("CoW required on shared partial block");
+    assert_eq!(cow.valid_tokens, 1);
+    pool.apply_cow_copy(cow).expect("cpu CoW copy");
+    let got_decode_a1 = engine
+        .forward_paged(&[11], plan_a1.start_pos, &table_a, &mut pool)
+        .expect("paged decode a1");
+    assert!(max_abs_diff(&exp_decode_a1, &got_decode_a1) <= 1e-5);
+
+    // Sequence B decodes divergent token 15 -> proves A's CoW did NOT corrupt B's block!
+    let plan_b1 = alloc.append_tokens_plan(&mut table_b, 1).expect("plan b1");
+    assert!(
+        plan_b1.cow_copy.is_none(),
+        "B now exclusively owns old tail"
+    );
+    let got_decode_b1 = engine
+        .forward_paged(&[15], plan_b1.start_pos, &table_b, &mut pool)
+        .expect("paged decode b1");
+    assert!(max_abs_diff(&exp_decode_b1, &got_decode_b1) <= 1e-5);
+
+    alloc.free_table(&mut table_a, None).expect("free a");
+    alloc.free_table(&mut table_b, None).expect("free b");
+    alloc.release_block(dummy0, None).expect("free d0");
+    alloc.release_block(dummy1, None).expect("free d1");
+    alloc.assert_invariants().expect("invariants");
+    assert_eq!(alloc.free_blocks(), 12);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_paged_prefill_decode_cow_and_event_fence_match_contiguous() {
+    use ferrum_kv::{BlockAllocator, BlockTable};
+
+    let dir = temp_model_dir("cuda_paged");
+    let cfg = tiny_test_qwen2_config();
+    write_synthetic_qwen2_checkpoint(&dir, &cfg, DType::F32, 27182).expect("write fixture");
+
+    let loaded_cfg = Qwen2Config::from_dir(&dir).expect("config");
+    let weights = load_qwen2_weights(&dir, &loaded_cfg, WeightLoadDType::F32).expect("weights");
+    let prompt = [4u32, 5, 6, 7, 8, 9, 10];
+
+    for (dtype, tol) in [
+        (DType::F32, 1e-5_f32),
+        (DType::F16, 2e-2_f32),
+        (DType::Bf16, 4e-2_f32),
+    ] {
+        let gpu = CudaQwen2Engine::from_weights(&weights, 0, dtype).expect("cuda engine");
+
+        // Contiguous reference branches A (append 11) and B (append 15).
+        let mut contig_a = gpu.create_kv_cache(16).expect("contig_a");
+        let exp_p = gpu
+            .forward_prefill(&prompt, &mut contig_a)
+            .expect("contig prefill");
+        let exp_a1 = gpu
+            .forward_decode(11, &mut contig_a)
+            .expect("contig decode a1");
+
+        let mut contig_b = gpu.create_kv_cache(16).expect("contig_b");
+        let _ = gpu
+            .forward_prefill(&prompt, &mut contig_b)
+            .expect("contig prefill b");
+        let exp_b1 = gpu
+            .forward_decode(15, &mut contig_b)
+            .expect("contig decode b1");
+
+        // GPU Paged pool + real CudaEventFence event-safe reclamation!
+        let mut alloc = BlockAllocator::new(12, 3).expect("alloc");
+        let mut pool = gpu.create_paged_kv_pool(12, 3).expect("gpu paged pool");
+        let mut table_a = BlockTable::new(3).expect("table_a");
+        let plan_p = alloc
+            .append_tokens_plan(&mut table_a, prompt.len())
+            .expect("plan prefill");
+        let got_p = gpu
+            .forward_paged(&prompt, plan_p.start_pos, &table_a, &mut pool)
+            .expect("gpu paged prefill");
+        assert!(
+            max_abs_diff(&exp_p, &got_p) <= tol,
+            "GPU {dtype} paged prefill diff {} > {tol}",
+            max_abs_diff(&exp_p, &got_p)
+        );
+
+        let mut table_b = alloc.fork_table(&table_a).expect("fork b");
+
+        let plan_a1 = alloc.append_tokens_plan(&mut table_a, 1).expect("plan a1");
+        let cow = plan_a1.cow_copy.expect("CoW on GPU partial tail");
+        gpu.apply_paged_cow_copy(&mut pool, cow)
+            .expect("GPU CoW kernel");
+        let got_a1 = gpu
+            .forward_paged(&[11], plan_a1.start_pos, &table_a, &mut pool)
+            .expect("gpu paged decode a1");
+        assert!(
+            max_abs_diff(&exp_a1, &got_a1) <= tol,
+            "GPU {dtype} paged decode A diff {} > {tol}",
+            max_abs_diff(&exp_a1, &got_a1)
+        );
+
+        let plan_b1 = alloc.append_tokens_plan(&mut table_b, 1).expect("plan b1");
+        let got_b1 = gpu
+            .forward_paged(&[15], plan_b1.start_pos, &table_b, &mut pool)
+            .expect("gpu paged decode b1");
+        assert!(
+            max_abs_diff(&exp_b1, &got_b1) <= tol,
+            "GPU {dtype} paged decode B diff {} > {tol}",
+            max_abs_diff(&exp_b1, &got_b1)
+        );
+
+        // Release both tables guarded by a real CUDA event recorded on the GPU stream!
+        let fence = gpu.record_kv_fence(&pool).expect("record CUDA event fence");
+        alloc
+            .free_table(&mut table_a, Some(fence.clone()))
+            .expect("free a");
+        alloc.free_table(&mut table_b, Some(fence)).expect("free b");
+        let _ = alloc
+            .wait_and_reclaim_all()
+            .expect("wait & reclaim CUDA fence");
+        alloc.assert_invariants().expect("invariants");
+        assert_eq!(alloc.free_blocks(), 12);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn paged_prefix_cached_generation_matches_contiguous_isolates_tenants_and_cleans_up_on_cancel() {
+    use ferrum_engine::{StreamControl, generate_tokens_paged_streaming};
+    use ferrum_kv::{PagedKvManager, PrefixNamespace};
+
+    let dir = temp_model_dir("paged_prefix_gen");
+    let cfg = tiny_test_qwen2_config();
+    write_synthetic_qwen2_checkpoint(&dir, &cfg, DType::F32, 4242).expect("write fixture");
+
+    let loaded_cfg = Qwen2Config::from_dir(&dir).expect("config");
+    let weights = load_qwen2_weights(&dir, &loaded_cfg, WeightLoadDType::F32).expect("weights");
+    let cpu = CpuQwen2Engine::from_weights(&weights).expect("cpu engine");
+
+    let shared_prefix = [4u32, 5, 6, 7, 8, 9]; // 6 tokens = 2 full blocks at block_size=3
+    let prompt_a1 = [4u32, 5, 6, 7, 8, 9, 10, 11];
+    let prompt_a2 = [4u32, 5, 6, 7, 8, 9, 14, 15];
+    assert_eq!(&prompt_a1[..6], &shared_prefix);
+    let params = SamplingParams::greedy(5, vec![999]);
+
+    // Ground truth from P03 contiguous generation.
+    let exp_a1 = generate_tokens(&cpu, &prompt_a1, &params, 32).expect("contig a1");
+    let exp_a2 = generate_tokens(&cpu, &prompt_a2, &params, 32).expect("contig a2");
+
+    let ns_alice =
+        PrefixNamespace::new("synth-rev-1", "base", DType::F32, "synth-tok-hash", "alice")
+            .expect("alice");
+    let ns_bob = ns_alice.with_tenant("bob").expect("bob");
+
+    let mut mgr = PagedKvManager::new(16, 3).expect("mgr");
+    let mut pool = cpu.create_paged_kv_pool(16, 3).expect("pool");
+
+    // 1. Cold run for Alice -> 0 prefix hits, caches 2 full prefix blocks.
+    let r1 = generate_tokens_paged_streaming(
+        &cpu,
+        &mut mgr,
+        &mut pool,
+        &ns_alice,
+        &prompt_a1,
+        &params,
+        |_| StreamControl::Continue,
+    )
+    .expect("cold a1");
+    assert_eq!(r1.prefix_matched_blocks, 0);
+    assert_eq!(r1.generation.generated_tokens, exp_a1.generated_tokens);
+    assert_eq!(mgr.allocator_stats().allocated_blocks, 0);
+    assert_eq!(mgr.allocator_stats().cached_evictable_blocks, 2);
+
+    // 2. Warm run for Alice with shared 6-token prefix + different suffix -> 2 blocks reused!
+    let r2 = generate_tokens_paged_streaming(
+        &cpu,
+        &mut mgr,
+        &mut pool,
+        &ns_alice,
+        &prompt_a2,
+        &params,
+        |_| StreamControl::Continue,
+    )
+    .expect("warm a2");
+    assert_eq!(r2.prefix_matched_blocks, 2);
+    assert_eq!(r2.prefix_matched_tokens, 6);
+    assert_eq!(
+        r2.generation.generated_tokens, exp_a2.generated_tokens,
+        "warm prefix-cached paged generation must match contiguous generation token-for-token!"
+    );
+
+    // 3. Bob sends identical prompt -> strict tenant isolation MUST yield 0 prefix hits!
+    let r_bob = generate_tokens_paged_streaming(
+        &cpu,
+        &mut mgr,
+        &mut pool,
+        &ns_bob,
+        &prompt_a2,
+        &params,
+        |_| StreamControl::Continue,
+    )
+    .expect("bob");
+    assert_eq!(r_bob.prefix_matched_blocks, 0);
+    assert_eq!(r_bob.generation.generated_tokens, exp_a2.generated_tokens);
+
+    // 4. Mid-decode cancellation MUST release all active blocks cleanly with zero leaks!
+    let r_cancel = generate_tokens_paged_streaming(
+        &cpu,
+        &mut mgr,
+        &mut pool,
+        &ns_alice,
+        &prompt_a1,
+        &params,
+        |ev| {
+            if ev.step >= 1 {
+                StreamControl::Cancel
+            } else {
+                StreamControl::Continue
+            }
+        },
+    )
+    .expect("cancel");
+    assert_eq!(r_cancel.generation.stop_reason, StopReason::Cancelled);
+    assert_eq!(mgr.allocator_stats().allocated_blocks, 0);
+    mgr.assert_invariants().expect("manager invariants");
+
+    // 5. Repeat identical warm prefix parity & tenant isolation check on CUDA if enabled!
+    #[cfg(feature = "cuda")]
+    {
+        let gpu = CudaQwen2Engine::from_weights(&weights, 0, DType::F32).expect("gpu engine");
+        let exp_gpu = generate_tokens(&gpu, &prompt_a2, &params, 32).expect("gpu contig");
+        let mut gpu_mgr = PagedKvManager::new(16, 3).expect("gpu mgr");
+        let mut gpu_pool = gpu.create_paged_kv_pool(16, 3).expect("gpu pool");
+
+        let _ = generate_tokens_paged_streaming(
+            &gpu,
+            &mut gpu_mgr,
+            &mut gpu_pool,
+            &ns_alice,
+            &prompt_a1,
+            &params,
+            |_| StreamControl::Continue,
+        )
+        .expect("gpu cold");
+        let warm_gpu = generate_tokens_paged_streaming(
+            &gpu,
+            &mut gpu_mgr,
+            &mut gpu_pool,
+            &ns_alice,
+            &prompt_a2,
+            &params,
+            |_| StreamControl::Continue,
+        )
+        .expect("gpu warm");
+        assert_eq!(warm_gpu.prefix_matched_blocks, 2);
+        assert_eq!(
+            warm_gpu.generation.generated_tokens,
+            exp_gpu.generated_tokens
+        );
+
+        let bob_gpu = generate_tokens_paged_streaming(
+            &gpu,
+            &mut gpu_mgr,
+            &mut gpu_pool,
+            &ns_bob,
+            &prompt_a2,
+            &params,
+            |_| StreamControl::Continue,
+        )
+        .expect("gpu bob");
+        assert_eq!(bob_gpu.prefix_matched_blocks, 0);
+        let _ = gpu_mgr.wait_and_reclaim_all().expect("reclaim gpu fences");
+        assert_eq!(gpu_mgr.allocator_stats().allocated_blocks, 0);
+        gpu_mgr.assert_invariants().expect("gpu mgr invariants");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

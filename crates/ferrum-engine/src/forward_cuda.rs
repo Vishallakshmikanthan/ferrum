@@ -12,11 +12,13 @@ use ferrum_core::{DType, FerrumError, Result};
 use ferrum_cuda::{
     CuBlasHandle, CudaContext, CudaKernels, CudaStream, DeviceBuffer, GpuFloatBuffer,
 };
+use ferrum_kv::{BlockTable, CowCopyAction, SharedFence};
 use ferrum_model::{Qwen2Config, Qwen2Weights};
 use ferrum_tensor::Tensor;
 
 use crate::forward_cpu::ForwardTrace;
 use crate::kv_cache::GpuKvCache;
+use crate::paged_kv::GpuPagedKvPool;
 
 struct CudaLayerWeights {
     input_layernorm: GpuFloatBuffer,
@@ -268,6 +270,402 @@ impl CudaQwen2Engine {
             max_seq_len,
             &self.stream,
         )
+    }
+
+    /// Allocates a matching physical paged [`GpuPagedKvPool`] in VRAM with `num_blocks` blocks.
+    pub fn create_paged_kv_pool(
+        &self,
+        num_blocks: usize,
+        block_size: usize,
+    ) -> Result<GpuPagedKvPool> {
+        GpuPagedKvPool::new(
+            Arc::clone(&self.ctx),
+            &self.config,
+            self.compute_dtype,
+            num_blocks,
+            block_size,
+            &self.stream,
+        )
+    }
+
+    /// Borrows the underlying CUDA context (for external microbenchmarks and timing).
+    pub fn cuda_context(&self) -> &Arc<CudaContext> {
+        &self.ctx
+    }
+
+    /// Borrows the engine's dedicated CUDA execution stream.
+    pub fn cuda_stream(&self) -> &CudaStream {
+        &self.stream
+    }
+
+    /// Borrows loaded CUDA CUBIN kernels.
+    pub fn cuda_kernels(&self) -> &CudaKernels {
+        &self.kernels
+    }
+
+    /// Records a CUDA completion event fence on this engine's stream for event-safe KV reclamation.
+    pub fn record_kv_fence(&self, pool: &GpuPagedKvPool) -> Result<SharedFence> {
+        pool.record_completion_fence(&self.stream)
+    }
+
+    /// Enqueues a GPU Copy-on-Write block copy on this engine's stream before mutating a tail block.
+    pub fn apply_paged_cow_copy(
+        &self,
+        pool: &mut GpuPagedKvPool,
+        cow: CowCopyAction,
+    ) -> Result<()> {
+        pool.apply_cow_copy(&self.kernels, cow, &self.stream)
+    }
+
+    /// Runs paged prefill, suffix-prefill (`start_pos > 0`), or single-token decode on GPU
+    /// against `block_table` and `pool`, returning `[vocab_size]` FP32 logits.
+    pub fn forward_paged(
+        &self,
+        token_ids: &[u32],
+        start_pos: usize,
+        block_table: &BlockTable,
+        pool: &mut GpuPagedKvPool,
+    ) -> Result<Vec<f32>> {
+        if token_ids.is_empty() {
+            return Err(FerrumError::invalid_input(
+                "GPU paged forward pass requires at least one token ID",
+            ));
+        }
+        if pool.dtype() != self.compute_dtype {
+            return Err(FerrumError::DTypeMismatch {
+                expected: self.compute_dtype,
+                actual: pool.dtype(),
+            });
+        }
+        if block_table.block_size() != pool.block_size() {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "BlockTable block_size ({}) != GPU paged pool block_size ({})",
+                    block_table.block_size(),
+                    pool.block_size()
+                ),
+            });
+        }
+
+        let seq_len = token_ids.len();
+        let end_pos = start_pos
+            .checked_add(seq_len)
+            .ok_or(FerrumError::Overflow {
+                context: "GPU paged forward end_pos",
+            })?;
+        if end_pos > block_table.num_tokens() {
+            return Err(FerrumError::OutOfBounds {
+                message: format!(
+                    "GPU paged forward range {start_pos}..{end_pos} exceeds BlockTable num_tokens {}",
+                    block_table.num_tokens()
+                ),
+            });
+        }
+        if end_pos > self.config.max_position_embeddings {
+            return Err(FerrumError::OutOfBounds {
+                message: format!(
+                    "sequence end {end_pos} exceeds max_position_embeddings {}",
+                    self.config.max_position_embeddings
+                ),
+            });
+        }
+
+        let vocab_size = self.config.vocab_size;
+        for &tok in token_ids {
+            if (tok as usize) >= vocab_size {
+                return Err(FerrumError::OutOfBounds {
+                    message: format!("token ID {tok} out of bounds for vocab_size {vocab_size}"),
+                });
+            }
+        }
+
+        // Validate every physical block ID on host BEFORE uploading block_table to VRAM.
+        let block_ids_host = block_table.physical_block_ids();
+        for &bid in &block_ids_host {
+            if (bid as usize) >= pool.num_blocks() {
+                return Err(FerrumError::OutOfBounds {
+                    message: format!(
+                        "BlockTable physical block {bid} out of range for GPU pool num_blocks={}",
+                        pool.num_blocks()
+                    ),
+                });
+            }
+        }
+
+        let positions_host: Vec<u32> = (start_pos..end_pos)
+            .map(|p| {
+                u32::try_from(p).map_err(|_| FerrumError::Overflow {
+                    context: "GPU paged RoPE position u32 conversion",
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let token_ids_gpu =
+            DeviceBuffer::from_host_slice(Arc::clone(&self.ctx), token_ids, &self.stream)?;
+        let positions_gpu =
+            DeviceBuffer::from_host_slice(Arc::clone(&self.ctx), &positions_host, &self.stream)?;
+        let block_table_gpu =
+            DeviceBuffer::from_host_slice(Arc::clone(&self.ctx), &block_ids_host, &self.stream)?;
+
+        let mut scratch_guard = self.scratch.borrow_mut();
+        let need_alloc = scratch_guard.as_ref().is_none_or(|s| s.seq_len != seq_len);
+        if need_alloc {
+            self.stream.synchronize()?;
+            *scratch_guard = Some(GpuScratch::allocate(
+                &self.ctx,
+                &self.config,
+                self.compute_dtype,
+                seq_len,
+                &self.stream,
+            )?);
+        }
+        let s = scratch_guard.as_mut().expect("scratch initialized above");
+
+        let hidden = self.config.hidden_size;
+        let inter = self.config.intermediate_size;
+        let h_q = self.config.num_attention_heads;
+        let h_kv = self.config.num_key_value_heads;
+        let head_dim = self.config.head_dim();
+        let q_dim = self.config.q_dim();
+        let kv_dim = self.config.kv_dim();
+        let block_size = pool.block_size();
+        let num_pool_blocks = pool.num_blocks();
+
+        self.kernels.embedding(
+            &self.embed_tokens,
+            &token_ids_gpu,
+            &mut s.h,
+            vocab_size,
+            hidden,
+            &self.stream,
+        )?;
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            self.kernels.rms_norm(
+                &s.h,
+                &layer.input_layernorm,
+                &mut s.norm,
+                seq_len,
+                hidden,
+                self.config.rms_norm_eps,
+                &self.stream,
+            )?;
+
+            self.cublas.linear_nt(
+                &s.norm,
+                &layer.q_proj_weight,
+                &mut s.q_shd,
+                seq_len,
+                hidden,
+                q_dim,
+                &self.stream,
+            )?;
+            self.kernels.add_bias_inplace(
+                &mut s.q_shd,
+                &layer.q_proj_bias,
+                seq_len,
+                q_dim,
+                &self.stream,
+            )?;
+
+            self.cublas.linear_nt(
+                &s.norm,
+                &layer.k_proj_weight,
+                &mut s.k_shd,
+                seq_len,
+                hidden,
+                kv_dim,
+                &self.stream,
+            )?;
+            self.kernels.add_bias_inplace(
+                &mut s.k_shd,
+                &layer.k_proj_bias,
+                seq_len,
+                kv_dim,
+                &self.stream,
+            )?;
+
+            self.cublas.linear_nt(
+                &s.norm,
+                &layer.v_proj_weight,
+                &mut s.v_shd,
+                seq_len,
+                hidden,
+                kv_dim,
+                &self.stream,
+            )?;
+            self.kernels.add_bias_inplace(
+                &mut s.v_shd,
+                &layer.v_proj_bias,
+                seq_len,
+                kv_dim,
+                &self.stream,
+            )?;
+
+            self.kernels.transpose_shd_to_hsd(
+                &s.q_shd,
+                &mut s.q_hsd,
+                seq_len,
+                h_q,
+                head_dim,
+                &self.stream,
+            )?;
+            self.kernels.transpose_shd_to_hsd(
+                &s.k_shd,
+                &mut s.k_hsd,
+                seq_len,
+                h_kv,
+                head_dim,
+                &self.stream,
+            )?;
+            self.kernels.transpose_shd_to_hsd(
+                &s.v_shd,
+                &mut s.v_hsd,
+                seq_len,
+                h_kv,
+                head_dim,
+                &self.stream,
+            )?;
+
+            self.kernels.rope(
+                &s.q_hsd,
+                &positions_gpu,
+                &mut s.q_rot,
+                [1, h_q, seq_len, head_dim],
+                self.config.rope_theta,
+                &self.stream,
+            )?;
+            self.kernels.rope(
+                &s.k_hsd,
+                &positions_gpu,
+                &mut s.k_rot,
+                [1, h_kv, seq_len, head_dim],
+                self.config.rope_theta,
+                &self.stream,
+            )?;
+
+            // Scatter new K/V directly into physical blocks via block_table.
+            {
+                let (k_pool, v_pool) = pool.layer_kv_mut(layer_idx)?;
+                self.kernels.paged_kv_write(
+                    &s.k_rot,
+                    &s.v_hsd,
+                    k_pool,
+                    v_pool,
+                    &block_table_gpu,
+                    h_kv,
+                    seq_len,
+                    head_dim,
+                    block_size,
+                    num_pool_blocks,
+                    start_pos,
+                    &self.stream,
+                )?;
+            }
+
+            // Tiled online-softmax paged causal GQA attention across all prefix + new blocks.
+            {
+                let (k_pool, v_pool) = pool.layer_kv(layer_idx)?;
+                self.kernels.paged_gqa_attention(
+                    &s.q_rot,
+                    k_pool,
+                    v_pool,
+                    &block_table_gpu,
+                    &mut s.attn_shd,
+                    h_q,
+                    h_kv,
+                    seq_len,
+                    head_dim,
+                    block_size,
+                    num_pool_blocks,
+                    start_pos,
+                    &self.stream,
+                )?;
+            }
+
+            self.cublas.linear_nt(
+                &s.attn_shd,
+                &layer.o_proj_weight,
+                &mut s.o_out,
+                seq_len,
+                q_dim,
+                hidden,
+                &self.stream,
+            )?;
+            self.kernels.add_inplace(&mut s.h, &s.o_out, &self.stream)?;
+
+            self.kernels.rms_norm(
+                &s.h,
+                &layer.post_attention_layernorm,
+                &mut s.norm,
+                seq_len,
+                hidden,
+                self.config.rms_norm_eps,
+                &self.stream,
+            )?;
+            self.cublas.linear_nt(
+                &s.norm,
+                &layer.gate_proj_weight,
+                &mut s.gate,
+                seq_len,
+                hidden,
+                inter,
+                &self.stream,
+            )?;
+            self.cublas.linear_nt(
+                &s.norm,
+                &layer.up_proj_weight,
+                &mut s.up,
+                seq_len,
+                hidden,
+                inter,
+                &self.stream,
+            )?;
+            self.kernels
+                .silu_mul(&s.gate, &s.up, &mut s.mlp_mid, &self.stream)?;
+            self.cublas.linear_nt(
+                &s.mlp_mid,
+                &layer.down_proj_weight,
+                &mut s.mlp_out,
+                seq_len,
+                inter,
+                hidden,
+                &self.stream,
+            )?;
+            self.kernels
+                .add_inplace(&mut s.h, &s.mlp_out, &self.stream)?;
+        }
+
+        self.kernels.rms_norm(
+            &s.h,
+            &self.final_norm,
+            &mut s.norm,
+            seq_len,
+            hidden,
+            self.config.rms_norm_eps,
+            &self.stream,
+        )?;
+        self.kernels.slice_row(
+            &s.norm,
+            &mut s.last_hidden,
+            seq_len,
+            hidden,
+            seq_len - 1,
+            &self.stream,
+        )?;
+        self.cublas.linear_nt(
+            &s.last_hidden,
+            &self.lm_head,
+            &mut s.logits,
+            1,
+            hidden,
+            vocab_size,
+            &self.stream,
+        )?;
+
+        // Synchronizes `self.stream` inside D2H so temporary GPU buffers (`token_ids_gpu`,
+        // `positions_gpu`, `block_table_gpu`) remain alive for the entire GPU pass!
+        s.logits.copy_to_host_f32(&self.stream)
     }
 
     /// Runs prompt prefill on GPU and returns the last token's `[vocab_size]` FP32 logits.

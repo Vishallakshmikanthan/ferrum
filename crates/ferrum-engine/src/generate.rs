@@ -6,6 +6,7 @@
 use std::time::Instant;
 
 use ferrum_core::{FerrumError, Result};
+use ferrum_kv::{BlockTable, CowCopyAction, PagedKvManager, PrefixNamespace, SharedFence};
 use serde::{Deserialize, Serialize};
 
 use crate::forward_cpu::CpuQwen2Engine;
@@ -14,6 +15,9 @@ use crate::forward_cuda::CudaQwen2Engine;
 use crate::kv_cache::CpuKvCache;
 #[cfg(feature = "cuda")]
 use crate::kv_cache::GpuKvCache;
+use crate::paged_kv::CpuPagedKvPool;
+#[cfg(feature = "cuda")]
+use crate::paged_kv::GpuPagedKvPool;
 use crate::sampling::{DeterministicRng, SamplingParams, StopReason, sample_next_token};
 
 /// Cooperative control directive returned by a streaming token observer.
@@ -282,6 +286,276 @@ where
             decode_tokens_per_sec,
         },
     })
+}
+
+/// Complete output of a paged, prefix-cache-aware generation run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PagedGenerationResult {
+    /// Standard token sequence, stop reason, and wall-clock timings.
+    pub generation: GenerationResult,
+    /// Number of full prefix blocks reused from the tenant-scoped prefix cache.
+    pub prefix_matched_blocks: usize,
+    /// Number of prompt tokens whose KV states were reused without running prefill.
+    pub prefix_matched_tokens: usize,
+    /// Peak logical blocks held by this sequence during execution.
+    pub peak_blocks_used: usize,
+}
+
+/// Shared execution contract for paged KV prefill/decode backends (CPU & CUDA).
+pub trait PagedBackendRunner {
+    /// Physical backing paged KV storage pool (`CpuPagedKvPool` or `GpuPagedKvPool`).
+    type Pool;
+
+    /// Executes a Copy-on-Write physical block copy before mutating a shared/sealed tail block.
+    fn apply_cow_copy(&self, pool: &mut Self::Pool, cow: CowCopyAction) -> Result<()>;
+
+    /// Executes paged prefill, suffix-prefill (`start_pos > 0`), or single-token decode.
+    fn forward_paged(
+        &self,
+        token_ids: &[u32],
+        start_pos: usize,
+        block_table: &BlockTable,
+        pool: &mut Self::Pool,
+    ) -> Result<Vec<f32>>;
+
+    /// Records an optional asynchronous completion fence (real `CudaEvent` on CUDA, `None` on CPU).
+    fn record_completion_fence(&self, pool: &Self::Pool) -> Result<Option<SharedFence>>;
+}
+
+impl PagedBackendRunner for CpuQwen2Engine {
+    type Pool = CpuPagedKvPool;
+
+    fn apply_cow_copy(&self, pool: &mut Self::Pool, cow: CowCopyAction) -> Result<()> {
+        pool.apply_cow_copy(cow)
+    }
+
+    fn forward_paged(
+        &self,
+        token_ids: &[u32],
+        start_pos: usize,
+        block_table: &BlockTable,
+        pool: &mut Self::Pool,
+    ) -> Result<Vec<f32>> {
+        self.forward_paged(token_ids, start_pos, block_table, pool)
+    }
+
+    fn record_completion_fence(&self, _pool: &Self::Pool) -> Result<Option<SharedFence>> {
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl PagedBackendRunner for CudaQwen2Engine {
+    type Pool = GpuPagedKvPool;
+
+    fn apply_cow_copy(&self, pool: &mut Self::Pool, cow: CowCopyAction) -> Result<()> {
+        self.apply_paged_cow_copy(pool, cow)
+    }
+
+    fn forward_paged(
+        &self,
+        token_ids: &[u32],
+        start_pos: usize,
+        block_table: &BlockTable,
+        pool: &mut Self::Pool,
+    ) -> Result<Vec<f32>> {
+        self.forward_paged(token_ids, start_pos, block_table, pool)
+    }
+
+    fn record_completion_fence(&self, pool: &Self::Pool) -> Result<Option<SharedFence>> {
+        Ok(Some(self.record_kv_fence(pool)?))
+    }
+}
+
+/// Executes paged, tenant-scoped prefix-cached prefill + single-token decode with
+/// cooperative streaming cancellation and **guaranteed leak-free block release** on all paths.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_tokens_paged_streaming<E, F>(
+    engine: &E,
+    manager: &mut PagedKvManager,
+    pool: &mut E::Pool,
+    namespace: &PrefixNamespace,
+    prompt_tokens: &[u32],
+    params: &SamplingParams,
+    mut on_token: F,
+) -> Result<PagedGenerationResult>
+where
+    E: PagedBackendRunner,
+    F: FnMut(TokenEvent) -> StreamControl,
+{
+    params.validate()?;
+    namespace.validate()?;
+    if prompt_tokens.is_empty() {
+        return Err(FerrumError::invalid_input(
+            "paged generation requires a non-empty prompt",
+        ));
+    }
+
+    if params.max_new_tokens == 0 {
+        return Ok(PagedGenerationResult {
+            generation: GenerationResult {
+                prompt_tokens: prompt_tokens.to_vec(),
+                generated_tokens: Vec::new(),
+                stop_reason: StopReason::MaxTokens,
+                timings: GenerationTimings {
+                    prompt_tokens: prompt_tokens.len(),
+                    generated_tokens: 0,
+                    prefill_ms: 0.0,
+                    ttft_ms: 0.0,
+                    decode_ms: 0.0,
+                    tpot_ms: 0.0,
+                    decode_tokens_per_sec: 0.0,
+                },
+            },
+            prefix_matched_blocks: 0,
+            prefix_matched_tokens: 0,
+            peak_blocks_used: 0,
+        });
+    }
+
+    let matched = manager.match_and_acquire_prefix(namespace, prompt_tokens)?;
+    let prefix_matched_blocks = matched.matched_blocks;
+    let prefix_matched_tokens = matched.matched_tokens;
+    let mut table = matched.block_table;
+
+    let run_result = (|| -> Result<PagedGenerationResult> {
+        let mut rng = DeterministicRng::from_seed(params.seed);
+        let mut generated = Vec::with_capacity(params.max_new_tokens);
+        let mut peak_blocks_used = table.num_blocks();
+
+        // Phase 1: Suffix prefill over unmatched prompt tokens (`>= 1` token guaranteed).
+        let suffix = &prompt_tokens[prefix_matched_tokens..];
+        let t_start = Instant::now();
+        let prefill_plan = manager.prepare_append(&mut table, suffix.len(), true)?;
+        peak_blocks_used = peak_blocks_used.max(table.num_blocks());
+        if let Some(cow) = prefill_plan.cow_copy {
+            engine.apply_cow_copy(pool, cow)?;
+        }
+        let prefill_logits = engine.forward_paged(suffix, prefill_plan.start_pos, &table, pool)?;
+        let prefill_ms = t_start.elapsed().as_secs_f64() * 1_000.0;
+
+        // Seal & index all completed full prompt prefix blocks into the tenant-scoped cache.
+        let _ = manager.insert_full_prefix_blocks(namespace, &table, prompt_tokens)?;
+
+        let mut next_token = sample_next_token(&prefill_logits, params, &mut rng)?;
+        let ttft_ms = t_start.elapsed().as_secs_f64() * 1_000.0;
+        let first_is_eos = params.is_eos(next_token);
+        generated.push(next_token);
+
+        let first_ctrl = on_token(TokenEvent {
+            step: 0,
+            token_id: next_token,
+            is_eos: first_is_eos,
+            elapsed_ms: ttft_ms,
+        });
+
+        if first_is_eos || first_ctrl == StreamControl::Cancel {
+            let stop_reason = if first_is_eos {
+                StopReason::EosToken(next_token)
+            } else {
+                StopReason::Cancelled
+            };
+            return Ok(PagedGenerationResult {
+                generation: GenerationResult {
+                    prompt_tokens: prompt_tokens.to_vec(),
+                    generated_tokens: generated,
+                    stop_reason,
+                    timings: GenerationTimings {
+                        prompt_tokens: prompt_tokens.len(),
+                        generated_tokens: 1,
+                        prefill_ms,
+                        ttft_ms,
+                        decode_ms: 0.0,
+                        tpot_ms: 0.0,
+                        decode_tokens_per_sec: 0.0,
+                    },
+                },
+                prefix_matched_blocks,
+                prefix_matched_tokens,
+                peak_blocks_used,
+            });
+        }
+
+        // Phase 2: Paged single-token decode loop.
+        let mut stop_reason = StopReason::MaxTokens;
+        let t_decode = Instant::now();
+        let mut decode_steps = 0usize;
+
+        while generated.len() < params.max_new_tokens {
+            let step_plan = manager.prepare_append(&mut table, 1, true)?;
+            peak_blocks_used = peak_blocks_used.max(table.num_blocks());
+            if let Some(cow) = step_plan.cow_copy {
+                engine.apply_cow_copy(pool, cow)?;
+            }
+            let logits = engine.forward_paged(&[next_token], step_plan.start_pos, &table, pool)?;
+            next_token = sample_next_token(&logits, params, &mut rng)?;
+            let is_eos = params.is_eos(next_token);
+            let step = generated.len();
+            generated.push(next_token);
+            decode_steps += 1;
+
+            let ctrl = on_token(TokenEvent {
+                step,
+                token_id: next_token,
+                is_eos,
+                elapsed_ms: t_start.elapsed().as_secs_f64() * 1_000.0,
+            });
+
+            if is_eos {
+                stop_reason = StopReason::EosToken(next_token);
+                break;
+            }
+            if ctrl == StreamControl::Cancel {
+                stop_reason = StopReason::Cancelled;
+                break;
+            }
+        }
+
+        let decode_ms = if decode_steps > 0 {
+            t_decode.elapsed().as_secs_f64() * 1_000.0
+        } else {
+            0.0
+        };
+        let tpot_ms = if decode_steps > 0 {
+            decode_ms / (decode_steps as f64)
+        } else {
+            0.0
+        };
+        let decode_tokens_per_sec = if decode_steps > 0 && decode_ms > 0.0 {
+            (decode_steps as f64) / (decode_ms / 1_000.0)
+        } else {
+            0.0
+        };
+
+        Ok(PagedGenerationResult {
+            generation: GenerationResult {
+                prompt_tokens: prompt_tokens.to_vec(),
+                generated_tokens: generated.clone(),
+                stop_reason,
+                timings: GenerationTimings {
+                    prompt_tokens: prompt_tokens.len(),
+                    generated_tokens: generated.len(),
+                    prefill_ms,
+                    ttft_ms,
+                    decode_ms,
+                    tpot_ms,
+                    decode_tokens_per_sec,
+                },
+            },
+            prefix_matched_blocks,
+            prefix_matched_tokens,
+            peak_blocks_used,
+        })
+    })();
+
+    // Always release sequence blocks guarded by a hardware completion fence (even on cancel/error!).
+    let fence = engine.record_completion_fence(pool).ok().flatten();
+    let release_res = manager.release_sequence(&mut table, fence);
+    match (run_result, release_res) {
+        (Ok(res), Ok(_)) => Ok(res),
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(rel_err)) => Err(rel_err),
+    }
 }
 
 #[cfg(test)]
