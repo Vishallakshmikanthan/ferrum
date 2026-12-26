@@ -19,6 +19,7 @@ const KERNEL_SOURCES: &[(&str, &str)] = &[
     ("PAGED_ATTENTION_CUBIN", "paged_attention.cu"),
     ("FUSED_OPS_CUBIN", "fused_ops.cu"),
     ("GEMM_TILED_CUBIN", "gemm_tiled.cu"),
+    ("QUANT_GEMM_CUBIN", "quant_gemm.cu"),
 ];
 
 fn main() {

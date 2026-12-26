@@ -39,6 +39,7 @@ pub use cublas::CuBlasHandle;
 #[cfg(feature = "cuda")]
 pub use cublaslt::{
     CuBlasLtHandle, CublasLtAlgo, CublasLtHeuristicCandidate, DEFAULT_CUBLASLT_WORKSPACE_BYTES,
+    LowPrecisionGemmProbe,
 };
 #[cfg(feature = "cuda")]
 pub use graph::{CudaGraph, CudaGraphExec, StreamCaptureStatus};

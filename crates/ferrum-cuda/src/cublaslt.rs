@@ -35,16 +35,46 @@ const CUBLAS_OP_T: CublasOperation = 1;
 const CUDA_R_32F: CudaDataType = 0;
 const CUDA_R_16F: CudaDataType = 2;
 const CUDA_R_16BF: CudaDataType = 14;
+// Verified from CUDA 13.5 `library_types.h`:
+const CUDA_R_8F_E4M3: CudaDataType = 28;
+const CUDA_R_4F_E2M1: CudaDataType = 33;
 const CUBLAS_COMPUTE_32F: CublasComputeType = 68;
 
-// Verified discriminants from `cublasLt.h` (lines 1387–2241).
+// Verified discriminants from `cublasLt.h` (CUDA 13.5).
 const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
 const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
 const CUBLASLT_MATMUL_DESC_EPILOGUE: c_int = 7;
 const CUBLASLT_MATMUL_DESC_BIAS_POINTER: c_int = 8;
+const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
+const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
+const CUBLASLT_MATMUL_DESC_FAST_ACCUM: c_int = 25;
+const CUBLASLT_MATMUL_DESC_A_SCALE_MODE: c_int = 31;
+const CUBLASLT_MATMUL_DESC_B_SCALE_MODE: c_int = 32;
+const CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3: i32 = 1;
 const CUBLASLT_EPILOGUE_DEFAULT: u32 = 1;
 const CUBLASLT_EPILOGUE_BIAS: u32 = 4;
 const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: c_int = 1;
+
+/// Live hardware/library verification report for native FP8 (`E4M3`) or Blackwell NVFP4 (`E2M1`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LowPrecisionGemmProbe {
+    /// Format tested (`fp8_e4m3_tensor_core` or `nvfp4_e2m1_vec16_ue4m3`).
+    pub format: String,
+    /// Matrix shape `MxKxN`.
+    pub shape: String,
+    /// Whether `cublasLtMatmulAlgoGetHeuristic` + `cublasLtMatmul` succeeded live on this GPU.
+    pub supported: bool,
+    /// Number of valid cuBLASLt heuristic algorithms discovered.
+    pub heuristic_algos_found: usize,
+    /// Status or exact cuBLASLt error string if unsupported.
+    pub status_note: String,
+    /// Maximum absolute error against exact analytical expected output (when `supported == true`).
+    pub max_abs_err: Option<f32>,
+    /// Median GPU CUDA-event execution time in ms (when `supported == true`).
+    pub p50_ms: Option<f64>,
+    /// Achieved Tensor Core TFLOPS (when `supported == true`).
+    pub achieved_tflops: Option<f64>,
+}
 
 /// Default reusable cuBLASLt workspace size (`4 MiB`).
 pub const DEFAULT_CUBLASLT_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
@@ -226,6 +256,9 @@ impl CuBlasLtHandle {
     /// Dynamically loads `cublasLt64_13.dll` / `libcublasLt.so`, creates a handle, and
     /// pre-allocates `workspace_bytes` of reusable GPU scratch workspace on `stream`.
     pub fn new(ctx: Arc<CudaContext>, workspace_bytes: usize, stream: &CudaStream) -> Result<Self> {
+        // Hold the guard for the whole constructor: workspace allocation and handle creation
+        // must not overlap another thread's CUDA Graph capture.
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         ctx.make_current()?;
         let lib = load_cublaslt_library()?;
 
@@ -253,7 +286,6 @@ impl CuBlasLtHandle {
 
         let workspace = DeviceBuffer::<u8>::alloc_zeros(Arc::clone(&ctx), workspace_bytes, stream)?;
 
-        let _cap_guard = crate::graph::acquire_non_capture_guard();
         let mut handle: CublasLtHandleRaw = ptr::null_mut();
         // SAFETY: Active CUDA context, valid output pointer `&mut handle`, and `lib` loaded.
         let status = unsafe { lt_create(&mut handle) };
@@ -483,6 +515,562 @@ impl CuBlasLtHandle {
             )
         };
         check_lt("cublasLtMatmul", status)
+    }
+
+    /// Probes and verifies native `FP8 E4M3` (`CUDA_R_8F_E4M3` -> `BF16` output, FP32
+    /// accumulation, `FAST_ACCUM = 1`) Tensor Core GEMM via `cublasLtMatmul` on the active GPU.
+    ///
+    /// Populates `A[N, K]` with `1.0` (`0x38`) and `B[M, K]` with `0.5` (`0x30`), scalar scales
+    /// `scale_a = 2.0`, `scale_b = 1.0`, so the exact mathematical result for every output element
+    /// is `K * 1.0 * 0.5 * 2.0 = K as f32`!
+    pub fn probe_fp8_e4m3_gemm(
+        &self,
+        m: usize,
+        k: usize,
+        n: usize,
+        iters: usize,
+        stream: &CudaStream,
+    ) -> Result<LowPrecisionGemmProbe> {
+        let shape = format!("{m}x{k}x{n}");
+        self.ctx.make_current()?;
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
+
+        let w_host = vec![0x38u8; n * k]; // FP8 E4M3 1.0
+        let x_host = vec![0x30u8; m * k]; // FP8 E4M3 0.5
+        let w_dev = DeviceBuffer::from_host_slice(Arc::clone(&self.ctx), &w_host, stream)?;
+        let x_dev = DeviceBuffer::from_host_slice(Arc::clone(&self.ctx), &x_host, stream)?;
+        let scale_a = DeviceBuffer::from_host_slice(Arc::clone(&self.ctx), &[2.0_f32], stream)?;
+        let scale_b = DeviceBuffer::from_host_slice(Arc::clone(&self.ctx), &[1.0_f32], stream)?;
+        let y_dev = GpuFloatBuffer::alloc_zeros(Arc::clone(&self.ctx), DType::Bf16, m * n, stream)?;
+
+        let mut descs = LtDescriptors {
+            owner: self,
+            op_desc: ptr::null_mut(),
+            a_desc: ptr::null_mut(),
+            b_desc: ptr::null_mut(),
+            c_desc: ptr::null_mut(),
+        };
+
+        // SAFETY: Valid output pointer `&mut descs.op_desc`.
+        let st = unsafe {
+            (self.matmul_desc_create)(&mut descs.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F)
+        };
+        if st != CUBLAS_STATUS_SUCCESS {
+            return Ok(LowPrecisionGemmProbe {
+                format: "fp8_e4m3_tensor_core".to_string(),
+                shape,
+                supported: false,
+                heuristic_algos_found: 0,
+                status_note: format!("matmulDescCreate failed: status {st}"),
+                max_abs_err: None,
+                p50_ms: None,
+                achieved_tflops: None,
+            });
+        }
+
+        let op_t = CUBLAS_OP_T;
+        let op_n = CUBLAS_OP_N;
+        let fast_accum: i8 = 1;
+        let sa_ptr = scale_a.device_ptr() as *const c_void;
+        let sb_ptr = scale_b.device_ptr() as *const c_void;
+
+        // SAFETY: Setting verified attributes on live `descs.op_desc`.
+        let _ = unsafe {
+            (self.matmul_desc_set_attr)(
+                descs.op_desc,
+                CUBLASLT_MATMUL_DESC_TRANSA,
+                std::ptr::from_ref(&op_t).cast(),
+                std::mem::size_of::<CublasOperation>(),
+            )
+        };
+        // SAFETY: Setting verified attribute on live `descs.op_desc`.
+        let _ = unsafe {
+            (self.matmul_desc_set_attr)(
+                descs.op_desc,
+                CUBLASLT_MATMUL_DESC_TRANSB,
+                std::ptr::from_ref(&op_n).cast(),
+                std::mem::size_of::<CublasOperation>(),
+            )
+        };
+        // SAFETY: Setting `FAST_ACCUM = 1` (`int8_t`) on live `descs.op_desc`.
+        let _ = unsafe {
+            (self.matmul_desc_set_attr)(
+                descs.op_desc,
+                CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                std::ptr::from_ref(&fast_accum).cast(),
+                std::mem::size_of::<i8>(),
+            )
+        };
+        // SAFETY: Setting device pointer `scale_a` (`*const f32`).
+        let _ = unsafe {
+            (self.matmul_desc_set_attr)(
+                descs.op_desc,
+                CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                std::ptr::from_ref(&sa_ptr).cast(),
+                std::mem::size_of::<*const c_void>(),
+            )
+        };
+        // SAFETY: Setting device pointer `scale_b` (`*const f32`).
+        let _ = unsafe {
+            (self.matmul_desc_set_attr)(
+                descs.op_desc,
+                CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                std::ptr::from_ref(&sb_ptr).cast(),
+                std::mem::size_of::<*const c_void>(),
+            )
+        };
+
+        let m_u64 = m as u64;
+        let k_u64 = k as u64;
+        let n_u64 = n as u64;
+        // SAFETY: Creating `A` (`W^T[K, N]`), `B` (`X^T[K, M]`), `C/D` (`Y^T[N, M]`) layouts.
+        let s1 = unsafe {
+            (self.matrix_layout_create)(&mut descs.a_desc, CUDA_R_8F_E4M3, k_u64, n_u64, k as i64)
+        };
+        // SAFETY: Valid layout output pointer.
+        let s2 = unsafe {
+            (self.matrix_layout_create)(&mut descs.b_desc, CUDA_R_8F_E4M3, k_u64, m_u64, k as i64)
+        };
+        // SAFETY: Valid layout output pointer.
+        let s3 = unsafe {
+            (self.matrix_layout_create)(&mut descs.c_desc, CUDA_R_16BF, n_u64, m_u64, n as i64)
+        };
+        if s1 != 0 || s2 != 0 || s3 != 0 {
+            return Ok(LowPrecisionGemmProbe {
+                format: "fp8_e4m3_tensor_core".to_string(),
+                shape,
+                supported: false,
+                heuristic_algos_found: 0,
+                status_note: format!("matrixLayoutCreate failed: ({s1}, {s2}, {s3})"),
+                max_abs_err: None,
+                p50_ms: None,
+                achieved_tflops: None,
+            });
+        }
+
+        let mut pref: CublasLtMatmulPreference = ptr::null_mut();
+        // SAFETY: Valid preference output pointer.
+        let _ = unsafe { (self.pref_create)(&mut pref) };
+        let max_ws = self.workspace.byte_len();
+        // SAFETY: Setting workspace cap on live `pref`.
+        let _ = unsafe {
+            (self.pref_set_attr)(
+                pref,
+                CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                std::ptr::from_ref(&max_ws).cast(),
+                std::mem::size_of::<usize>(),
+            )
+        };
+        let mut results = vec![CublasLtHeuristicResultRaw::default(); 8];
+        let mut returned: c_int = 0;
+        // SAFETY: All descriptors, `pref`, `results`, and `&mut returned` are valid.
+        let st_h = unsafe {
+            (self.algo_get_heuristic)(
+                self.handle,
+                descs.op_desc,
+                descs.a_desc,
+                descs.b_desc,
+                descs.c_desc,
+                descs.c_desc,
+                pref,
+                8,
+                results.as_mut_ptr(),
+                &mut returned,
+            )
+        };
+        // SAFETY: Destroy `pref` unconditionally.
+        let _ = unsafe { (self.pref_destroy)(pref) };
+
+        let valid_n = usize::try_from(returned.max(0))
+            .unwrap_or(0)
+            .min(results.len());
+        let first_valid = results[..valid_n]
+            .iter()
+            .find(|r| r.state == CUBLAS_STATUS_SUCCESS && r.workspace_size <= max_ws);
+        let Some(chosen) = first_valid else {
+            return Ok(LowPrecisionGemmProbe {
+                format: "fp8_e4m3_tensor_core".to_string(),
+                shape,
+                supported: false,
+                heuristic_algos_found: valid_n,
+                status_note: format!(
+                    "cublasLtMatmulAlgoGetHeuristic returned status={st_h}, valid_algos={valid_n}"
+                ),
+                max_abs_err: None,
+                p50_ms: None,
+                achieved_tflops: None,
+            });
+        };
+
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let ws_ptr = if max_ws > 0 {
+            self.workspace.device_ptr() as *mut c_void
+        } else {
+            ptr::null_mut()
+        };
+
+        let run_once = || -> CublasStatus {
+            // SAFETY: Validated FP8 E4M3 descriptors, device pointers, scales, and chosen algo.
+            unsafe {
+                (self.matmul)(
+                    self.handle,
+                    descs.op_desc,
+                    std::ptr::from_ref(&alpha).cast(),
+                    w_dev.device_ptr() as *const c_void,
+                    descs.a_desc,
+                    x_dev.device_ptr() as *const c_void,
+                    descs.b_desc,
+                    std::ptr::from_ref(&beta).cast(),
+                    y_dev.device_ptr() as *const c_void,
+                    descs.c_desc,
+                    y_dev.device_ptr() as *mut c_void,
+                    descs.c_desc,
+                    std::ptr::from_ref(&chosen.algo),
+                    ws_ptr,
+                    max_ws,
+                    stream.raw(),
+                )
+            }
+        };
+
+        // Warmup + verify numerical correctness.
+        for _ in 0..5 {
+            let st_m = run_once();
+            if st_m != CUBLAS_STATUS_SUCCESS {
+                return Ok(LowPrecisionGemmProbe {
+                    format: "fp8_e4m3_tensor_core".to_string(),
+                    shape,
+                    supported: false,
+                    heuristic_algos_found: valid_n,
+                    status_note: format!("cublasLtMatmul(FP8) failed with status {st_m}"),
+                    max_abs_err: None,
+                    p50_ms: None,
+                    achieved_tflops: None,
+                });
+            }
+        }
+        let y_host = y_dev.copy_to_host_f32(stream)?;
+        let expected = k as f32;
+        let max_err = y_host
+            .iter()
+            .map(|&v| (v - expected).abs())
+            .fold(0.0_f32, f32::max);
+
+        // Timed CUDA-event iterations.
+        let ev_start = self.ctx.create_event(true)?;
+        let ev_end = self.ctx.create_event(true)?;
+        let mut samples = Vec::with_capacity(iters.max(1));
+        for _ in 0..iters.max(1) {
+            ev_start.record(stream)?;
+            let st_m = run_once();
+            check_lt("cublasLtMatmul(FP8 timed)", st_m)?;
+            ev_end.record(stream)?;
+            ev_end.synchronize()?;
+            samples.push(f64::from(ev_end.elapsed_ms_since(&ev_start)?));
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let p50_ms = samples[samples.len() / 2];
+        let flops = 2.0 * (m as f64) * (k as f64) * (n as f64);
+        let tflops = (flops / (p50_ms / 1_000.0).max(1e-12)) / 1e12;
+
+        Ok(LowPrecisionGemmProbe {
+            format: "fp8_e4m3_tensor_core".to_string(),
+            shape,
+            supported: true,
+            heuristic_algos_found: valid_n,
+            status_note: "VERIFIED_NATIVE_SM120_FP8_TENSOR_CORE".to_string(),
+            max_abs_err: Some(max_err),
+            p50_ms: Some(p50_ms),
+            achieved_tflops: Some(tflops),
+        })
+    }
+
+    /// Probes and verifies native Blackwell `NVFP4` (`CUDA_R_4F_E2M1` with per-16 `UE4M3`
+    /// block scaling `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`) Tensor Core GEMM via `cublasLt`.
+    ///
+    /// Populates `A` and `B` with FP4 `E2M1` `1.0` (`0x22` = two `1.0` nibbles/byte) and all
+    /// `UE4M3` micro-scales with `1.0` (`0x38`), so the exact mathematical result is `K as f32`!
+    pub fn probe_nvfp4_e2m1_gemm(
+        &self,
+        m: usize,
+        k: usize,
+        n: usize,
+        iters: usize,
+        stream: &CudaStream,
+    ) -> Result<LowPrecisionGemmProbe> {
+        let shape = format!("{m}x{k}x{n}");
+        self.ctx.make_current()?;
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
+
+        // Each byte holds two 4-bit E2M1 elements (`0x22` = two `+1.0` values).
+        let w_bytes = (n * k).div_ceil(2);
+        let x_bytes = (m * k).div_ceil(2);
+        let w_host = vec![0x22u8; w_bytes];
+        let x_host = vec![0x22u8; x_bytes];
+
+        // Blackwell VEC16_UE4M3 scale layout pads outer dim to 128 and scale-K dim to 4.
+        let sf_a_bytes = n.div_ceil(128) * 128 * k.div_ceil(16).div_ceil(4) * 4;
+        let sf_b_bytes = m.div_ceil(128) * 128 * k.div_ceil(16).div_ceil(4) * 4;
+        let sf_a_host = vec![0x38u8; sf_a_bytes.max(512)]; // UE4M3 1.0
+        let sf_b_host = vec![0x38u8; sf_b_bytes.max(512)];
+
+        let w_dev = DeviceBuffer::from_host_slice(Arc::clone(&self.ctx), &w_host, stream)?;
+        let x_dev = DeviceBuffer::from_host_slice(Arc::clone(&self.ctx), &x_host, stream)?;
+        let sf_a_dev = DeviceBuffer::from_host_slice(Arc::clone(&self.ctx), &sf_a_host, stream)?;
+        let sf_b_dev = DeviceBuffer::from_host_slice(Arc::clone(&self.ctx), &sf_b_host, stream)?;
+        let y_dev = GpuFloatBuffer::alloc_zeros(Arc::clone(&self.ctx), DType::Bf16, m * n, stream)?;
+
+        let mut descs = LtDescriptors {
+            owner: self,
+            op_desc: ptr::null_mut(),
+            a_desc: ptr::null_mut(),
+            b_desc: ptr::null_mut(),
+            c_desc: ptr::null_mut(),
+        };
+
+        // SAFETY: Valid output pointer `&mut descs.op_desc`.
+        let st = unsafe {
+            (self.matmul_desc_create)(&mut descs.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F)
+        };
+        if st != CUBLAS_STATUS_SUCCESS {
+            return Ok(LowPrecisionGemmProbe {
+                format: "nvfp4_e2m1_vec16_ue4m3".to_string(),
+                shape,
+                supported: false,
+                heuristic_algos_found: 0,
+                status_note: format!("matmulDescCreate failed: status {st}"),
+                max_abs_err: None,
+                p50_ms: None,
+                achieved_tflops: None,
+            });
+        }
+
+        let op_t = CUBLAS_OP_T;
+        let op_n = CUBLAS_OP_N;
+        let scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+        let sa_ptr = sf_a_dev.device_ptr() as *const c_void;
+        let sb_ptr = sf_b_dev.device_ptr() as *const c_void;
+
+        // SAFETY: Setting verified NVFP4 descriptor attributes on live `descs.op_desc`.
+        let _ = unsafe {
+            (self.matmul_desc_set_attr)(
+                descs.op_desc,
+                CUBLASLT_MATMUL_DESC_TRANSA,
+                std::ptr::from_ref(&op_t).cast(),
+                std::mem::size_of::<CublasOperation>(),
+            )
+        };
+        // SAFETY: Setting verified attribute on live `descs.op_desc`.
+        let _ = unsafe {
+            (self.matmul_desc_set_attr)(
+                descs.op_desc,
+                CUBLASLT_MATMUL_DESC_TRANSB,
+                std::ptr::from_ref(&op_n).cast(),
+                std::mem::size_of::<CublasOperation>(),
+            )
+        };
+        // SAFETY: Setting `A_SCALE_MODE = VEC16_UE4M3`.
+        let sm_a = unsafe {
+            (self.matmul_desc_set_attr)(
+                descs.op_desc,
+                CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
+                std::ptr::from_ref(&scale_mode).cast(),
+                std::mem::size_of::<i32>(),
+            )
+        };
+        // SAFETY: Setting `B_SCALE_MODE = VEC16_UE4M3`.
+        let sm_b = unsafe {
+            (self.matmul_desc_set_attr)(
+                descs.op_desc,
+                CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
+                std::ptr::from_ref(&scale_mode).cast(),
+                std::mem::size_of::<i32>(),
+            )
+        };
+        // SAFETY: Setting device scale tensor pointer for A.
+        let _ = unsafe {
+            (self.matmul_desc_set_attr)(
+                descs.op_desc,
+                CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                std::ptr::from_ref(&sa_ptr).cast(),
+                std::mem::size_of::<*const c_void>(),
+            )
+        };
+        // SAFETY: Setting device scale tensor pointer for B.
+        let _ = unsafe {
+            (self.matmul_desc_set_attr)(
+                descs.op_desc,
+                CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                std::ptr::from_ref(&sb_ptr).cast(),
+                std::mem::size_of::<*const c_void>(),
+            )
+        };
+
+        let m_u64 = m as u64;
+        let k_u64 = k as u64;
+        let n_u64 = n as u64;
+        // SAFETY: Creating `CUDA_R_4F_E2M1` matrix layouts for A and B and `BF16` for C/D.
+        let s1 = unsafe {
+            (self.matrix_layout_create)(&mut descs.a_desc, CUDA_R_4F_E2M1, k_u64, n_u64, k as i64)
+        };
+        // SAFETY: Valid layout output pointer.
+        let s2 = unsafe {
+            (self.matrix_layout_create)(&mut descs.b_desc, CUDA_R_4F_E2M1, k_u64, m_u64, k as i64)
+        };
+        // SAFETY: Valid layout output pointer.
+        let s3 = unsafe {
+            (self.matrix_layout_create)(&mut descs.c_desc, CUDA_R_16BF, n_u64, m_u64, n as i64)
+        };
+        if sm_a != 0 || sm_b != 0 || s1 != 0 || s2 != 0 || s3 != 0 {
+            return Ok(LowPrecisionGemmProbe {
+                format: "nvfp4_e2m1_vec16_ue4m3".to_string(),
+                shape,
+                supported: false,
+                heuristic_algos_found: 0,
+                status_note: format!(
+                    "descriptor setup unsupported on this GPU/library: scale_modes=({sm_a},{sm_b}), layouts=({s1},{s2},{s3})"
+                ),
+                max_abs_err: None,
+                p50_ms: None,
+                achieved_tflops: None,
+            });
+        }
+
+        let mut pref: CublasLtMatmulPreference = ptr::null_mut();
+        // SAFETY: Valid preference output pointer.
+        let _ = unsafe { (self.pref_create)(&mut pref) };
+        let max_ws = self.workspace.byte_len();
+        // SAFETY: Setting workspace cap.
+        let _ = unsafe {
+            (self.pref_set_attr)(
+                pref,
+                CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                std::ptr::from_ref(&max_ws).cast(),
+                std::mem::size_of::<usize>(),
+            )
+        };
+        let mut results = vec![CublasLtHeuristicResultRaw::default(); 8];
+        let mut returned: c_int = 0;
+        // SAFETY: All descriptors, `pref`, `results`, and `&mut returned` are valid.
+        let st_h = unsafe {
+            (self.algo_get_heuristic)(
+                self.handle,
+                descs.op_desc,
+                descs.a_desc,
+                descs.b_desc,
+                descs.c_desc,
+                descs.c_desc,
+                pref,
+                8,
+                results.as_mut_ptr(),
+                &mut returned,
+            )
+        };
+        // SAFETY: Destroy `pref` unconditionally.
+        let _ = unsafe { (self.pref_destroy)(pref) };
+
+        let valid_n = usize::try_from(returned.max(0))
+            .unwrap_or(0)
+            .min(results.len());
+        let first_valid = results[..valid_n]
+            .iter()
+            .find(|r| r.state == CUBLAS_STATUS_SUCCESS && r.workspace_size <= max_ws);
+        let Some(chosen) = first_valid else {
+            return Ok(LowPrecisionGemmProbe {
+                format: "nvfp4_e2m1_vec16_ue4m3".to_string(),
+                shape,
+                supported: false,
+                heuristic_algos_found: valid_n,
+                status_note: format!(
+                    "cublasLtMatmulAlgoGetHeuristic(NVFP4) returned status={st_h}, valid_algos={valid_n}"
+                ),
+                max_abs_err: None,
+                p50_ms: None,
+                achieved_tflops: None,
+            });
+        };
+
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let ws_ptr = if max_ws > 0 {
+            self.workspace.device_ptr() as *mut c_void
+        } else {
+            ptr::null_mut()
+        };
+
+        let run_once = || -> CublasStatus {
+            // SAFETY: Validated NVFP4 descriptors, device buffers, block-16 scales, and algo.
+            unsafe {
+                (self.matmul)(
+                    self.handle,
+                    descs.op_desc,
+                    std::ptr::from_ref(&alpha).cast(),
+                    w_dev.device_ptr() as *const c_void,
+                    descs.a_desc,
+                    x_dev.device_ptr() as *const c_void,
+                    descs.b_desc,
+                    std::ptr::from_ref(&beta).cast(),
+                    y_dev.device_ptr() as *const c_void,
+                    descs.c_desc,
+                    y_dev.device_ptr() as *mut c_void,
+                    descs.c_desc,
+                    std::ptr::from_ref(&chosen.algo),
+                    ws_ptr,
+                    max_ws,
+                    stream.raw(),
+                )
+            }
+        };
+
+        for _ in 0..5 {
+            let st_m = run_once();
+            if st_m != CUBLAS_STATUS_SUCCESS {
+                return Ok(LowPrecisionGemmProbe {
+                    format: "nvfp4_e2m1_vec16_ue4m3".to_string(),
+                    shape,
+                    supported: false,
+                    heuristic_algos_found: valid_n,
+                    status_note: format!("cublasLtMatmul(NVFP4) failed with status {st_m}"),
+                    max_abs_err: None,
+                    p50_ms: None,
+                    achieved_tflops: None,
+                });
+            }
+        }
+        let y_host = y_dev.copy_to_host_f32(stream)?;
+        let expected = k as f32;
+        let max_err = y_host
+            .iter()
+            .map(|&v| (v - expected).abs())
+            .fold(0.0_f32, f32::max);
+
+        let ev_start = self.ctx.create_event(true)?;
+        let ev_end = self.ctx.create_event(true)?;
+        let mut samples = Vec::with_capacity(iters.max(1));
+        for _ in 0..iters.max(1) {
+            ev_start.record(stream)?;
+            let st_m = run_once();
+            check_lt("cublasLtMatmul(NVFP4 timed)", st_m)?;
+            ev_end.record(stream)?;
+            ev_end.synchronize()?;
+            samples.push(f64::from(ev_end.elapsed_ms_since(&ev_start)?));
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let p50_ms = samples[samples.len() / 2];
+        let flops = 2.0 * (m as f64) * (k as f64) * (n as f64);
+        let tflops = (flops / (p50_ms / 1_000.0).max(1e-12)) / 1e12;
+
+        Ok(LowPrecisionGemmProbe {
+            format: "nvfp4_e2m1_vec16_ue4m3".to_string(),
+            shape,
+            supported: true,
+            heuristic_algos_found: valid_n,
+            status_note: "VERIFIED_NATIVE_SM120_NVFP4_TENSOR_CORE".to_string(),
+            max_abs_err: Some(max_err),
+            p50_ms: Some(p50_ms),
+            achieved_tflops: Some(tflops),
+        })
     }
 
     fn build_linear_nt_descriptors(

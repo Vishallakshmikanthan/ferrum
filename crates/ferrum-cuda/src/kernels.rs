@@ -65,6 +65,7 @@ pub struct CudaKernels {
     mod_paged_attention: CuModule,
     mod_fused_ops: CuModule,
     mod_gemm_tiled: CuModule,
+    mod_quant_gemm: CuModule,
 
     // P02 core FP32 kernels
     fn_vector_add_f32: CuFunction,
@@ -106,6 +107,12 @@ pub struct CudaKernels {
     fn_paged_gqa_attention_splitk: TypedKernelTriple,
     fn_paged_gqa_splitk_reduce: TypedKernelTriple,
     fn_tiled_gemm_nt: TypedKernelTriple,
+
+    // P08-T02 weight-only INT8 / INT4 dequantization & fused warp-cooperative GEMV/GEMM
+    fn_dequant_w8: TypedKernelTriple,
+    fn_dequant_w4: TypedKernelTriple,
+    fn_w8a16_linear_nt: TypedKernelTriple,
+    fn_w4a16_linear_nt: TypedKernelTriple,
 }
 
 /// GPU CSR metadata describing a packed ragged batch across `num_seqs` active sequences
@@ -180,6 +187,7 @@ impl CudaKernels {
             let mod_paged_attention = load_mod(embedded::PAGED_ATTENTION_CUBIN)?;
             let mod_fused_ops = load_mod(embedded::FUSED_OPS_CUBIN)?;
             let mod_gemm_tiled = load_mod(embedded::GEMM_TILED_CUBIN)?;
+            let mod_quant_gemm = load_mod(embedded::QUANT_GEMM_CUBIN)?;
 
             let lookup = |module: CuModule, name: &CStr| -> Result<CuFunction> {
                 // SAFETY: `module` is a live `CUmodule` loaded on the active context above.
@@ -346,6 +354,26 @@ impl CudaKernels {
                 f16_fn: lookup(mod_gemm_tiled, c"ferrum_tiled_gemm_nt_f16")?,
                 bf16_fn: lookup(mod_gemm_tiled, c"ferrum_tiled_gemm_nt_bf16")?,
             };
+            let fn_dequant_w8 = TypedKernelTriple {
+                f32_fn: lookup(mod_quant_gemm, c"ferrum_dequant_w8_to_f32")?,
+                f16_fn: lookup(mod_quant_gemm, c"ferrum_dequant_w8_to_f16")?,
+                bf16_fn: lookup(mod_quant_gemm, c"ferrum_dequant_w8_to_bf16")?,
+            };
+            let fn_dequant_w4 = TypedKernelTriple {
+                f32_fn: lookup(mod_quant_gemm, c"ferrum_dequant_w4_to_f32")?,
+                f16_fn: lookup(mod_quant_gemm, c"ferrum_dequant_w4_to_f16")?,
+                bf16_fn: lookup(mod_quant_gemm, c"ferrum_dequant_w4_to_bf16")?,
+            };
+            let fn_w8a16_linear_nt = TypedKernelTriple {
+                f32_fn: lookup(mod_quant_gemm, c"ferrum_w8a16_linear_nt_f32")?,
+                f16_fn: lookup(mod_quant_gemm, c"ferrum_w8a16_linear_nt_f16")?,
+                bf16_fn: lookup(mod_quant_gemm, c"ferrum_w8a16_linear_nt_bf16")?,
+            };
+            let fn_w4a16_linear_nt = TypedKernelTriple {
+                f32_fn: lookup(mod_quant_gemm, c"ferrum_w4a16_linear_nt_f32")?,
+                f16_fn: lookup(mod_quant_gemm, c"ferrum_w4a16_linear_nt_f16")?,
+                bf16_fn: lookup(mod_quant_gemm, c"ferrum_w4a16_linear_nt_bf16")?,
+            };
 
             Ok(Self {
                 ctx,
@@ -356,6 +384,7 @@ impl CudaKernels {
                 mod_paged_attention,
                 mod_fused_ops,
                 mod_gemm_tiled,
+                mod_quant_gemm,
                 fn_vector_add_f32,
                 fn_silu_f32,
                 fn_silu_mul_f32,
@@ -387,6 +416,10 @@ impl CudaKernels {
                 fn_paged_gqa_attention_splitk,
                 fn_paged_gqa_splitk_reduce,
                 fn_tiled_gemm_nt,
+                fn_dequant_w8,
+                fn_dequant_w4,
+                fn_w8a16_linear_nt,
+                fn_w4a16_linear_nt,
             })
         }
     }
@@ -2937,13 +2970,348 @@ impl CudaKernels {
             )
         }
     }
+
+    /// Coalesced GPU dequantization of per-row symmetric `INT8` weights (`[n, k]`) into `out`.
+    pub fn dequant_w8(
+        &self,
+        qweights: &DeviceBuffer<i8>,
+        scales: &DeviceBuffer<f32>,
+        out: &mut GpuFloatBuffer,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let total = n.checked_mul(k).ok_or(FerrumError::Overflow {
+            context: "dequant_w8 n * k",
+        })?;
+        if qweights.len() != total || scales.len() != n || out.len() != total {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "dequant_w8 mismatch for [{n}, {k}]: qw={}, scales={}, out={}",
+                    qweights.len(),
+                    scales.len(),
+                    out.len()
+                ),
+            });
+        }
+        if total == 0 {
+            return Ok(());
+        }
+        let func = self.fn_dequant_w8.select(out.dtype())?;
+        let grid_x = checked_grid_1d(total, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
+        let mut qw_ptr = qweights.device_ptr();
+        let mut s_ptr = scales.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut n_u64 = n as u64;
+        let mut k_u64 = k as u64;
+        let mut params: [*mut c_void; 5] = [
+            std::ptr::from_mut(&mut qw_ptr).cast(),
+            std::ptr::from_mut(&mut s_ptr).cast(),
+            std::ptr::from_mut(&mut out_ptr).cast(),
+            std::ptr::from_mut(&mut n_u64).cast(),
+            std::ptr::from_mut(&mut k_u64).cast(),
+        ];
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_dequant_w8_to_{f32,f16,bf16}` in `quant_gemm.cu`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Coalesced GPU dequantization of groupwise nibble-packed `INT4` weights (`[n, k]`) with
+    /// FP16 (`u16` bits) scales into `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dequant_w4(
+        &self,
+        packed: &DeviceBuffer<u8>,
+        scales_f16: &DeviceBuffer<u16>,
+        out: &mut GpuFloatBuffer,
+        n: usize,
+        k: usize,
+        group_size: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        if group_size == 0 || !group_size.is_multiple_of(2) || !k.is_multiple_of(group_size) {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "dequant_w4 requires positive even group_size ({group_size}) dividing k ({k})"
+                ),
+            });
+        }
+        let total = n.checked_mul(k).ok_or(FerrumError::Overflow {
+            context: "dequant_w4 n * k",
+        })?;
+        let packed_len = n.checked_mul(k / 2).ok_or(FerrumError::Overflow {
+            context: "dequant_w4 packed len",
+        })?;
+        let scales_len = n.checked_mul(k / group_size).ok_or(FerrumError::Overflow {
+            context: "dequant_w4 scales len",
+        })?;
+        if packed.len() != packed_len || scales_f16.len() != scales_len || out.len() != total {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "dequant_w4 mismatch for [{n}, {k}] G={group_size}: packed={} (exp {packed_len}), scales={} (exp {scales_len}), out={} (exp {total})",
+                    packed.len(),
+                    scales_f16.len(),
+                    out.len()
+                ),
+            });
+        }
+        if total == 0 {
+            return Ok(());
+        }
+        let func = self.fn_dequant_w4.select(out.dtype())?;
+        let grid_x = checked_grid_1d(packed_len, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
+        let mut p_ptr = packed.device_ptr();
+        let mut s_ptr = scales_f16.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut n_u64 = n as u64;
+        let mut k_u64 = k as u64;
+        let mut g_u64 = group_size as u64;
+        let mut params: [*mut c_void; 6] = [
+            std::ptr::from_mut(&mut p_ptr).cast(),
+            std::ptr::from_mut(&mut s_ptr).cast(),
+            std::ptr::from_mut(&mut out_ptr).cast(),
+            std::ptr::from_mut(&mut n_u64).cast(),
+            std::ptr::from_mut(&mut k_u64).cast(),
+            std::ptr::from_mut(&mut g_u64).cast(),
+        ];
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_dequant_w4_to_{f32,f16,bf16}` in `quant_gemm.cu`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Fused warp-cooperative weight-only `INT8` linear: `Y[M, N] = X[M, K] @ W_q8[N, K]^T (+ bias)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn w8a16_linear_nt(
+        &self,
+        x: &GpuFloatBuffer,
+        qweights: &DeviceBuffer<i8>,
+        scales: &DeviceBuffer<f32>,
+        bias: Option<&GpuFloatBuffer>,
+        y: &mut GpuFloatBuffer,
+        m: usize,
+        k: usize,
+        n: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(x, &[y])?;
+        if let Some(b) = bias {
+            if b.dtype() != dtype {
+                return Err(FerrumError::DTypeMismatch {
+                    expected: dtype,
+                    actual: b.dtype(),
+                });
+            }
+            if b.len() != n {
+                return Err(FerrumError::InvalidShape {
+                    message: format!("w8a16 bias len ({}) != n ({n})", b.len()),
+                });
+            }
+        }
+        let x_len = m.checked_mul(k).ok_or(FerrumError::Overflow {
+            context: "w8a16 m*k",
+        })?;
+        let w_len = n.checked_mul(k).ok_or(FerrumError::Overflow {
+            context: "w8a16 n*k",
+        })?;
+        let y_len = m.checked_mul(n).ok_or(FerrumError::Overflow {
+            context: "w8a16 m*n",
+        })?;
+        if x.len() != x_len || qweights.len() != w_len || scales.len() != n || y.len() != y_len {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "w8a16_linear_nt mismatch for M={m}, K={k}, N={n}: x={}, qw={}, scales={}, y={}",
+                    x.len(),
+                    qweights.len(),
+                    scales.len(),
+                    y.len()
+                ),
+            });
+        }
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+        let func = self.fn_w8a16_linear_nt.select(dtype)?;
+        let grid_x = u32::try_from(n.div_ceil(4)).map_err(|_| FerrumError::Overflow {
+            context: "w8a16 grid_x",
+        })?;
+        let grid_y = u32::try_from(m.div_ceil(4)).map_err(|_| FerrumError::Overflow {
+            context: "w8a16 grid_y",
+        })?;
+        if grid_x > self.ctx.max_grid_dim_x() || grid_y > self.ctx.max_grid_dim_y() {
+            return Err(FerrumError::InvalidShape {
+                message: format!("w8a16 grid ({grid_x}, {grid_y}) exceeds device limits"),
+            });
+        }
+        let mut x_ptr = x.device_ptr();
+        let mut qw_ptr = qweights.device_ptr();
+        let mut s_ptr = scales.device_ptr();
+        let mut b_ptr: u64 = bias.map_or(0, GpuFloatBuffer::device_ptr);
+        let mut y_ptr = y.device_ptr();
+        let mut m_u64 = m as u64;
+        let mut k_u64 = k as u64;
+        let mut n_u64 = n as u64;
+        let mut params: [*mut c_void; 8] = [
+            std::ptr::from_mut(&mut x_ptr).cast(),
+            std::ptr::from_mut(&mut qw_ptr).cast(),
+            std::ptr::from_mut(&mut s_ptr).cast(),
+            std::ptr::from_mut(&mut b_ptr).cast(),
+            std::ptr::from_mut(&mut y_ptr).cast(),
+            std::ptr::from_mut(&mut m_u64).cast(),
+            std::ptr::from_mut(&mut k_u64).cast(),
+            std::ptr::from_mut(&mut n_u64).cast(),
+        ];
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_w8a16_linear_nt_{f32,f16,bf16}` in `quant_gemm.cu`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, grid_y, 1],
+                [128, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Fused warp-cooperative groupwise `INT4` linear: `Y[M, N] = X[M, K] @ W_q4[N, K]^T (+ bias)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn w4a16_linear_nt(
+        &self,
+        x: &GpuFloatBuffer,
+        packed: &DeviceBuffer<u8>,
+        scales_f16: &DeviceBuffer<u16>,
+        bias: Option<&GpuFloatBuffer>,
+        y: &mut GpuFloatBuffer,
+        m: usize,
+        k: usize,
+        n: usize,
+        group_size: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(x, &[y])?;
+        if group_size == 0 || !group_size.is_multiple_of(2) || !k.is_multiple_of(group_size) {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "w4a16_linear_nt requires positive even group_size ({group_size}) dividing k ({k})"
+                ),
+            });
+        }
+        if let Some(b) = bias {
+            if b.dtype() != dtype {
+                return Err(FerrumError::DTypeMismatch {
+                    expected: dtype,
+                    actual: b.dtype(),
+                });
+            }
+            if b.len() != n {
+                return Err(FerrumError::InvalidShape {
+                    message: format!("w4a16 bias len ({}) != n ({n})", b.len()),
+                });
+            }
+        }
+        let x_len = m.checked_mul(k).ok_or(FerrumError::Overflow {
+            context: "w4a16 m*k",
+        })?;
+        let p_len = n.checked_mul(k / 2).ok_or(FerrumError::Overflow {
+            context: "w4a16 n*(k/2)",
+        })?;
+        let s_len = n.checked_mul(k / group_size).ok_or(FerrumError::Overflow {
+            context: "w4a16 scales",
+        })?;
+        let y_len = m.checked_mul(n).ok_or(FerrumError::Overflow {
+            context: "w4a16 m*n",
+        })?;
+        if x.len() != x_len
+            || packed.len() != p_len
+            || scales_f16.len() != s_len
+            || y.len() != y_len
+        {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "w4a16_linear_nt mismatch for M={m}, K={k}, N={n}, G={group_size}: x={}, packed={}, scales={}, y={}",
+                    x.len(),
+                    packed.len(),
+                    scales_f16.len(),
+                    y.len()
+                ),
+            });
+        }
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+        let func = self.fn_w4a16_linear_nt.select(dtype)?;
+        let grid_x = u32::try_from(n.div_ceil(4)).map_err(|_| FerrumError::Overflow {
+            context: "w4a16 grid_x",
+        })?;
+        let grid_y = u32::try_from(m.div_ceil(4)).map_err(|_| FerrumError::Overflow {
+            context: "w4a16 grid_y",
+        })?;
+        if grid_x > self.ctx.max_grid_dim_x() || grid_y > self.ctx.max_grid_dim_y() {
+            return Err(FerrumError::InvalidShape {
+                message: format!("w4a16 grid ({grid_x}, {grid_y}) exceeds device limits"),
+            });
+        }
+        let mut x_ptr = x.device_ptr();
+        let mut p_ptr = packed.device_ptr();
+        let mut s_ptr = scales_f16.device_ptr();
+        let mut b_ptr: u64 = bias.map_or(0, GpuFloatBuffer::device_ptr);
+        let mut y_ptr = y.device_ptr();
+        let mut m_u64 = m as u64;
+        let mut k_u64 = k as u64;
+        let mut n_u64 = n as u64;
+        let mut g_u64 = group_size as u64;
+        let mut params: [*mut c_void; 9] = [
+            std::ptr::from_mut(&mut x_ptr).cast(),
+            std::ptr::from_mut(&mut p_ptr).cast(),
+            std::ptr::from_mut(&mut s_ptr).cast(),
+            std::ptr::from_mut(&mut b_ptr).cast(),
+            std::ptr::from_mut(&mut y_ptr).cast(),
+            std::ptr::from_mut(&mut m_u64).cast(),
+            std::ptr::from_mut(&mut k_u64).cast(),
+            std::ptr::from_mut(&mut n_u64).cast(),
+            std::ptr::from_mut(&mut g_u64).cast(),
+        ];
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_w4a16_linear_nt_{f32,f16,bf16}` in `quant_gemm.cu`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, grid_y, 1],
+                [128, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
 }
 
 impl Drop for CudaKernels {
     fn drop(&mut self) {
         let _ = self.ctx.make_current();
         let _ = self.ctx.synchronize();
-        // SAFETY: All seven modules were loaded by `CudaKernels::load` and context is synchronized.
+        // SAFETY: All eight modules were loaded by `CudaKernels::load` and context is synchronized.
+        let _ = unsafe { self.ctx.api().module_unload(self.mod_quant_gemm) };
+        // SAFETY: Module owned by `self` and context is synchronized.
         let _ = unsafe { self.ctx.api().module_unload(self.mod_gemm_tiled) };
         // SAFETY: Module owned by `self` and context is synchronized.
         let _ = unsafe { self.ctx.api().module_unload(self.mod_fused_ops) };
