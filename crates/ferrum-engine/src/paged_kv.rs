@@ -10,7 +10,12 @@ use ferrum_kv::{BlockTable, CowCopyAction, KvCacheGeometry};
 use ferrum_model::Qwen2Config;
 
 #[cfg(feature = "cuda")]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "cuda")]
 use std::sync::{Arc, Mutex};
+
+#[cfg(feature = "cuda")]
+static NEXT_GPU_KV_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(feature = "cuda")]
 use ferrum_cuda::{CudaContext, CudaEvent, CudaKernels, CudaStream, GpuFloatBuffer};
@@ -270,6 +275,7 @@ impl CompletionFence for CudaEventFence {
 #[cfg(feature = "cuda")]
 #[derive(Debug)]
 pub struct GpuPagedKvPool {
+    pool_id: u64,
     ctx: Arc<CudaContext>,
     geom: KvCacheGeometry,
     num_blocks: usize,
@@ -328,6 +334,7 @@ impl GpuPagedKvPool {
         }
 
         Ok(Self {
+            pool_id: NEXT_GPU_KV_POOL_ID.fetch_add(1, Ordering::Relaxed),
             ctx,
             geom,
             num_blocks,
@@ -335,6 +342,23 @@ impl GpuPagedKvPool {
             keys,
             values,
         })
+    }
+
+    /// Returns the globally unique monotonic identity of this GPU KV pool allocation
+    /// (used to prevent stale CUDA Graph replay if a pool is replaced).
+    pub fn pool_id(&self) -> u64 {
+        self.pool_id
+    }
+
+    /// Returns `(device_ptr, byte_len)` pairs for every layer's K and V pool buffer
+    /// (verified before every CUDA Graph launch).
+    pub fn buffer_bindings(&self) -> Vec<(u64, usize)> {
+        let mut out = Vec::with_capacity(self.keys.len() * 2);
+        for (k, v) in self.keys.iter().zip(self.values.iter()) {
+            out.push((k.device_ptr(), k.byte_len()));
+            out.push((v.device_ptr(), v.byte_len()));
+        }
+        out
     }
 
     /// Returns validated KV geometry.

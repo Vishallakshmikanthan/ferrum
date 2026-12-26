@@ -761,3 +761,248 @@ fn ragged_batched_paged_forward_matches_single_seq_on_cpu_and_cuda() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn p07_t03_cuda_graph_decode_buckets_eager_fallback_cancellation_and_pool_swap() {
+    use ferrum_engine::{CudaOptimizationConfig, PagedBatchEntry};
+    use ferrum_kv::{BlockAllocator, BlockTable};
+
+    let dir = temp_model_dir("p07_t03_cuda_graphs");
+    let cfg = tiny_test_qwen2_config();
+    write_synthetic_qwen2_checkpoint(&dir, &cfg, DType::F32, 7073).expect("write fixture");
+    let weights = load_qwen2_weights(&dir, &cfg, WeightLoadDType::F32).expect("load weights");
+
+    let eager_engine = CudaQwen2Engine::from_weights(&weights, 0, DType::F32).expect("eager gpu");
+    eager_engine.set_optimization_config(CudaOptimizationConfig {
+        enable_kernel_fusion: true,
+        enable_splitk_attention: true,
+        splitk_partitions: 4,
+        enable_persistent_metadata: true,
+        enable_cuda_graphs: false,
+        decode_graph_buckets: Vec::new(),
+    });
+
+    let graph_engine = CudaQwen2Engine::from_weights(&weights, 0, DType::F32).expect("graph gpu");
+    graph_engine.set_optimization_config(CudaOptimizationConfig {
+        enable_kernel_fusion: true,
+        enable_splitk_attention: true,
+        splitk_partitions: 4,
+        enable_persistent_metadata: true,
+        enable_cuda_graphs: true,
+        decode_graph_buckets: vec![1, 2, 4],
+    });
+
+    let block_size = 4usize;
+    let num_blocks = 32usize;
+    let mut e_alloc = BlockAllocator::new(num_blocks, block_size).expect("e_alloc");
+    let mut g_alloc = BlockAllocator::new(num_blocks, block_size).expect("g_alloc");
+    let mut e_pool = eager_engine
+        .create_paged_kv_pool(num_blocks, block_size)
+        .expect("e_pool");
+    let mut g_pool = graph_engine
+        .create_paged_kv_pool(num_blocks, block_size)
+        .expect("g_pool");
+
+    // 1. Prefill 3 sequences -> MUST fall back to eager (`len > 1`), never capture graph!
+    let prompts: [&[u32]; 3] = [&[1, 5, 9, 12, 3], &[2, 6, 10], &[4, 8, 11, 7, 13, 14]];
+    let mut e_tables = Vec::new();
+    let mut g_tables = Vec::new();
+    for p in &prompts {
+        let mut et = BlockTable::new(block_size).expect("et");
+        let mut gt = BlockTable::new(block_size).expect("gt");
+        e_alloc.append_tokens_plan(&mut et, p.len()).expect("e pre");
+        g_alloc.append_tokens_plan(&mut gt, p.len()).expect("g pre");
+        e_tables.push(et);
+        g_tables.push(gt);
+    }
+    let e_pre_entries: Vec<PagedBatchEntry<'_>> = prompts
+        .iter()
+        .zip(&e_tables)
+        .map(|(p, bt)| PagedBatchEntry {
+            token_ids: p,
+            start_pos: 0,
+            block_table: bt,
+            compute_logits: true,
+        })
+        .collect();
+    let g_pre_entries: Vec<PagedBatchEntry<'_>> = prompts
+        .iter()
+        .zip(&g_tables)
+        .map(|(p, bt)| PagedBatchEntry {
+            token_ids: p,
+            start_pos: 0,
+            block_table: bt,
+            compute_logits: true,
+        })
+        .collect();
+    let e_pre = eager_engine
+        .forward_paged_batch(&e_pre_entries, &mut e_pool)
+        .expect("eager prefill");
+    let g_pre = graph_engine
+        .forward_paged_batch(&g_pre_entries, &mut g_pool)
+        .expect("graph prefill fallback");
+    assert_eq!(graph_engine.graph_stats().captures, 0);
+    assert_eq!(graph_engine.graph_stats().eager_fallbacks, 1);
+    for i in 0..3 {
+        let diff = max_abs_diff(e_pre[i].as_ref().unwrap(), g_pre[i].as_ref().unwrap());
+        assert!(diff < 1e-4, "prefill seq {i} diff {diff}");
+    }
+
+    // 2. Pure decode batch of 3 sequences -> pads cleanly into bucket B = 4 (`slot 3 = u32::MAX`)!
+    //    Run 2 consecutive decode steps to verify both initial capture AND subsequent replay!
+    let mut seq_lens = [prompts[0].len(), prompts[1].len(), prompts[2].len()];
+    for step in 0..2usize {
+        let toks = [(20 + step) as u32, (25 + step) as u32, (30 + step) as u32];
+        for i in 0..3 {
+            e_alloc
+                .append_tokens_plan(&mut e_tables[i], 1)
+                .expect("e dec");
+            g_alloc
+                .append_tokens_plan(&mut g_tables[i], 1)
+                .expect("g dec");
+        }
+        let e_entries: Vec<PagedBatchEntry<'_>> = (0..3)
+            .map(|i| PagedBatchEntry {
+                token_ids: &toks[i..i + 1],
+                start_pos: seq_lens[i],
+                block_table: &e_tables[i],
+                compute_logits: true,
+            })
+            .collect();
+        let g_entries: Vec<PagedBatchEntry<'_>> = (0..3)
+            .map(|i| PagedBatchEntry {
+                token_ids: &toks[i..i + 1],
+                start_pos: seq_lens[i],
+                block_table: &g_tables[i],
+                compute_logits: true,
+            })
+            .collect();
+        let e_out = eager_engine
+            .forward_paged_batch(&e_entries, &mut e_pool)
+            .expect("eager dec 3");
+        let g_out = graph_engine
+            .forward_paged_batch(&g_entries, &mut g_pool)
+            .expect("graph dec 3->bucket4");
+        for i in 0..3 {
+            let diff = max_abs_diff(e_out[i].as_ref().unwrap(), g_out[i].as_ref().unwrap());
+            assert!(diff < 1e-4, "step {step} seq {i} diff {diff}");
+            seq_lens[i] += 1;
+        }
+    }
+    let st_after_3 = graph_engine.graph_stats();
+    assert_eq!(st_after_3.captures, 1, "bucket 4 captured once");
+    assert_eq!(st_after_3.replays, 2, "bucket 4 replayed twice");
+    assert!(st_after_3.last_captured_nodes >= 20);
+
+    // 3. Mid-decode CANCELLATION of sequence 1! Release its blocks with a real CUDA event fence,
+    //    then continue decoding remaining 2 sequences -> switches cleanly to bucket B = 2!
+    let e_fence = eager_engine.record_kv_fence(&e_pool).expect("e fence");
+    let g_fence = graph_engine.record_kv_fence(&g_pool).expect("g fence");
+    e_alloc
+        .free_table(&mut e_tables[1], Some(e_fence))
+        .expect("e cancel seq1");
+    g_alloc
+        .free_table(&mut g_tables[1], Some(g_fence))
+        .expect("g cancel seq1");
+
+    let active_idx = [0usize, 2usize];
+    let toks_after_cancel = [18u32, 19u32];
+    for &idx in &active_idx {
+        e_alloc
+            .append_tokens_plan(&mut e_tables[idx], 1)
+            .expect("e post-cancel");
+        g_alloc
+            .append_tokens_plan(&mut g_tables[idx], 1)
+            .expect("g post-cancel");
+    }
+    let e_post = eager_engine
+        .forward_paged_batch(
+            &[
+                PagedBatchEntry {
+                    token_ids: &toks_after_cancel[0..1],
+                    start_pos: seq_lens[0],
+                    block_table: &e_tables[0],
+                    compute_logits: true,
+                },
+                PagedBatchEntry {
+                    token_ids: &toks_after_cancel[1..2],
+                    start_pos: seq_lens[2],
+                    block_table: &e_tables[2],
+                    compute_logits: true,
+                },
+            ],
+            &mut e_pool,
+        )
+        .expect("eager post-cancel");
+    let g_post = graph_engine
+        .forward_paged_batch(
+            &[
+                PagedBatchEntry {
+                    token_ids: &toks_after_cancel[0..1],
+                    start_pos: seq_lens[0],
+                    block_table: &g_tables[0],
+                    compute_logits: true,
+                },
+                PagedBatchEntry {
+                    token_ids: &toks_after_cancel[1..2],
+                    start_pos: seq_lens[2],
+                    block_table: &g_tables[2],
+                    compute_logits: true,
+                },
+            ],
+            &mut g_pool,
+        )
+        .expect("graph post-cancel bucket 2");
+    for slot in 0..2 {
+        let diff = max_abs_diff(
+            e_post[slot].as_ref().unwrap(),
+            g_post[slot].as_ref().unwrap(),
+        );
+        assert!(diff < 1e-4, "post-cancel slot {slot} diff {diff}");
+    }
+    assert_eq!(graph_engine.graph_stats().captures, 2, "bucket 2 captured");
+    assert_eq!(graph_engine.graph_stats().replays, 3);
+
+    // 4. Pool replacement safety: create a brand new GpuPagedKvPool (`pool_id` increments!).
+    //    Running bucket B = 1 on the new pool MUST capture a new graph instead of replaying old pool pointers!
+    let mut fresh_alloc = BlockAllocator::new(num_blocks, block_size).expect("fresh_alloc");
+    let mut fresh_pool = graph_engine
+        .create_paged_kv_pool(num_blocks, block_size)
+        .expect("fresh_pool");
+    assert_ne!(fresh_pool.pool_id(), g_pool.pool_id());
+    let mut ft = BlockTable::new(block_size).expect("ft");
+    fresh_alloc.append_tokens_plan(&mut ft, 1).expect("ft tok");
+    let _ = graph_engine
+        .forward_paged_batch(
+            &[PagedBatchEntry {
+                token_ids: &[7u32],
+                start_pos: 0,
+                block_table: &ft,
+                compute_logits: true,
+            }],
+            &mut fresh_pool,
+        )
+        .expect("graph on fresh pool");
+    assert_eq!(
+        graph_engine.graph_stats().captures,
+        3,
+        "fresh pool triggered clean capture"
+    );
+    assert_eq!(graph_engine.graph_stats().replays, 4);
+
+    // Verify zero KV leaks after freeing remaining tables!
+    let final_fence = graph_engine.record_kv_fence(&g_pool).expect("final fence");
+    g_alloc
+        .free_table(&mut g_tables[0], Some(final_fence.clone()))
+        .expect("free 0");
+    g_alloc
+        .free_table(&mut g_tables[2], Some(final_fence))
+        .expect("free 2");
+    graph_engine.cuda_stream().synchronize().expect("sync");
+    let _ = g_alloc.poll_reclaim().expect("poll reclaim");
+    assert_eq!(g_alloc.stats().allocated_blocks, 0);
+    assert_eq!(g_alloc.stats().pending_reclaim_blocks, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}

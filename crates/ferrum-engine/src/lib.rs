@@ -15,7 +15,7 @@ pub mod sampling;
 
 pub use forward_cpu::{CpuQwen2Engine, ForwardTrace};
 #[cfg(feature = "cuda")]
-pub use forward_cuda::CudaQwen2Engine;
+pub use forward_cuda::{CudaGraphStats, CudaOptimizationConfig, CudaQwen2Engine};
 pub use generate::{
     BatchedPagedRunner, GenerationResult, GenerationTimings, PagedBackendRunner, PagedBatchEntry,
     PagedGenerationResult, Qwen2BackendRunner, StreamControl, TokenEvent, generate_tokens,
