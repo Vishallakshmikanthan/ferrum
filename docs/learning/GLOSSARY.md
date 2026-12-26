@@ -59,3 +59,42 @@ This glossary grows with each completed phase. Every acronym and systems term in
 | Shared Memory | SMEM | P02 | Fast on-chip SRAM shared across threads inside one CUDA block. |
 | Stream | `CUstream` | P02 | Ordered FIFO queue of asynchronous GPU copies and kernel launches. |
 | Warp Shuffle | `__shfl_down_sync` | P02 | Register-to-register lane exchange inside a 32-thread warp without touching shared memory. |
+| Byte-Pair Encoding | BPE | P03 | Subword tokenizer merging frequent byte pairs into vocabulary IDs (`Qwen2.5` uses byte-level BPE with 151,936 vocab entries). |
+| Chat Template (ChatML) | — | P03 | Deterministic multi-turn prompt wrapper (`<\|im_start\|>role\ncontent<\|im_end\|>\n`) matching instruction fine-tuning. |
+| Contiguous KV Cache | — | P03 | Fixed-capacity per-layer `[num_kv_heads, max_seq_len, head_dim]` buffer holding past attention Keys and Values in linear memory. |
+| Cosine Similarity | — | P03 | Directional agreement $\frac{a \cdot b}{\|a\|\|b\|}$ between two activation or logit vectors (`1.0` = identical direction). |
+| Decode Phase | — | P03 | Single-token autoregressive generation loop (`S = 1`, memory-bandwidth-bound) reading cached Keys/Values and appending one slot per step. |
+| Decoder-Only Transformer | — | P03 | Autoregressive stack of `L` blocks (Pre-RMSNorm -> Causal Self-Attention + Residual -> Pre-RMSNorm -> SwiGLU MLP + Residual) + final RMSNorm + LM head. |
+| End-of-Sequence Token | EOS | P03 | Special stop token ID (`151645` `<\|im_end\|>` or `151643` `<\|endoftext\|>` in Qwen2.5-Instruct) terminating generation. |
+| Greedy Decoding | — | P03 | Deterministic selection of $\arg\max_v z_v$, breaking exact ties by lowest vocabulary ID. |
+| Language Model Head | LM Head | P03 | Output linear layer projecting `[1, hidden_size]` to `[vocab_size]` next-token logits. |
+| Logit Margin | — | P03 | Gap $z_{(1)} - z_{(2)}$ between top-1 and top-2 logits; determines whether 16-bit rounding can flip greedy argmax. |
+| Mixed-Precision Accumulation | — | P03 | Storing weights/activations in 16-bit (`BF16`/`FP16`) while accumulating GEMMs (`CUBLAS_COMPUTE_32F`), norms, and attention in `FP32`. |
+| Nucleus Sampling (Top-p) | — | P03 | Keeping the smallest set of highest-probability tokens whose cumulative probability reaches `top_p`, renormalizing, and sampling. |
+| Online Softmax | — | P03 | Streaming tiled softmax maintaining running row max $m$ and rescaled sum $l$ so attention runs in $O(1)$ extra VRAM. |
+| Pinned Revision | — | P03 | Immutable 40-character Git commit SHA (`7ae557604adf67be50417f59c2c2f167def9a775`) identifying exact checkpoint bytes and license. |
+| Prefill Phase | — | P03 | Initial parallel forward pass over all prompt tokens (`S = P`, compute-bound) filling the KV cache and emitting the first output token. |
+| Safetensors | — | P03 | Code-free binary tensor container (8-byte header length + UTF-8 JSON tensor table + raw contiguous tensor bytes). |
+| Tied Word Embeddings | — | P03 | Sharing one `[vocab_size, hidden_size]` weight matrix between `embed_tokens` and `lm_head` at zero extra memory cost. |
+| Time Per Output Token | TPOT | P03 | Average latency per decode token generated after the first output token. |
+| Time To First Token | TTFT | P03 | End-to-end latency from prompt submission through prefill and first token sample. |
+| Unit in the Last Place | ULP | P03 | Spacing between adjacent floating-point values at magnitude $|x|$ ($\approx 2^{-7}|x|$ for BF16, $2^{-10}|x|$ for FP16, $2^{-23}|x|$ for FP32). |
+| Byte-Pair Encoding | BPE | P03 | Subword tokenization algorithm merging frequent byte pairs into integer vocabulary IDs (`151,936` entries in Qwen2.5). |
+| Chat Template (ChatML) | — | P03 | Deterministic multi-turn text wrapper (`<\|im_start\|>role\ncontent<\|im_end\|>\n`) matching instruction fine-tuning. |
+| Contiguous KV Cache | — | P03 | Pre-allocated per-layer `[num_kv_heads, max_seq_len, head_dim]` buffer holding past attention Keys and Values (`12 KiB/token` in BF16 for Qwen2.5-0.5B). |
+| Cosine Similarity | — | P03 | Directional vector agreement $\frac{a \cdot b}{\|a\|\|b\|}$ used to compare activations and full-vocabulary logits against HuggingFace Transformers. |
+| Decode Phase | — | P03 | Memory-bandwidth-bound autoregressive loop processing one newly generated token (`S = 1`) per step against the KV cache. |
+| End-of-Sequence Token | EOS | P03 | Special stop token ID (`151645` `<\|im_end\|>` or `151643` `<\|endoftext\|>` in Qwen2.5-Instruct) terminating generation cleanly. |
+| Greedy Decoding | — | P03 | Deterministic argmax selection ($\arg\max_v z_v$), breaking exact ties by lowest token ID. |
+| Language Model Head | LM Head | P03 | Final linear projection mapping `[1, hidden_size]` last-token hidden state to `[vocab_size]` unnormalized next-token logits. |
+| Logit Margin | — | P03 | Gap $z_{(1)} - z_{(2)}$ between top-1 and top-2 vocabulary logits; margins smaller than 16-bit ULP can flip under BF16 rounding. |
+| Mixed-Precision Accumulation | — | P03 | Storing weights and activations in 16-bit (`BF16`/`FP16`) while accumulating dot products, norms, and softmax sums in 32-bit `FP32` (`CUBLAS_COMPUTE_32F`). |
+| Nucleus Sampling (Top-p) | — | P03 | Keeping the smallest prefix of highest-probability tokens whose cumulative probability reaches `top_p`, renormalizing, and sampling via inverse CDF. |
+| Online Softmax | — | P03 | Single-pass streaming softmax tracking running max $m$ and rescaled denominator $l$ across key tiles (`TILE_K = 256`) in $O(1)$ extra VRAM. |
+| Pinned Revision | — | P03 | Immutable 40-character Git commit SHA (`7ae557604adf67be50417f59c2c2f167def9a775`) + SHA-256 verifying exact weights and license provenance. |
+| Prefill Phase | — | P03 | Compute-bound initial pass over all $P$ prompt tokens (`S = P`) populating KV cache slots `0..P` and emitting the first token. |
+| Safetensors | — | P03 | Zero-code binary tensor archive (8-byte header length + JSON metadata + raw contiguous bytes), preventing Python `pickle` code execution. |
+| Tied Word Embeddings | — | P03 | Sharing one `[vocab_size, hidden_size]` weight matrix between `model.embed_tokens.weight` and `lm_head.weight` (`Arc` zero-copy in CPU RAM and VRAM). |
+| Time Per Output Token | TPOT | P03 | Average latency per generated decode token after the first token (`decode_ms / decode_steps`). |
+| Time To First Token | TTFT | P03 | End-to-end latency from prompt submission through prefill + first sampled token. |
+| Unit in the Last Place | ULP | P03 | Spacing between adjacent representable floats at magnitude $|x|$ (`~|x| * 2^-7` in BF16, `~|x| * 2^-10` in FP16, `~|x| * 2^-23` in FP32). |
