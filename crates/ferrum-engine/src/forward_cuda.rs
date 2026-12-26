@@ -996,6 +996,138 @@ impl CudaQwen2Engine {
         s.logits.copy_to_host_f32(&self.stream)
     }
 
+    /// Runs a single-sequence paged forward pass over `token_ids` starting at `start_pos`
+    /// using P07 fused kernels and returns **all** token logits `[token_ids.len() * vocab_size]`
+    /// (used for paged speculative target verification in Phase P08-T03).
+    pub fn forward_paged_all_logits(
+        &self,
+        token_ids: &[u32],
+        start_pos: usize,
+        block_table: &BlockTable,
+        pool: &mut GpuPagedKvPool,
+    ) -> Result<Vec<f32>> {
+        let _nvtx = NvtxRange::new(c"ferrum::forward_paged_all_logits");
+        if token_ids.is_empty() {
+            return Err(FerrumError::invalid_input(
+                "forward_paged_all_logits requires at least one token",
+            ));
+        }
+        if pool.dtype() != self.compute_dtype {
+            return Err(FerrumError::DTypeMismatch {
+                expected: self.compute_dtype,
+                actual: pool.dtype(),
+            });
+        }
+        let seq_len = token_ids.len();
+        let vocab_size = self.config.vocab_size;
+        let end_pos = start_pos
+            .checked_add(seq_len)
+            .ok_or(FerrumError::Overflow {
+                context: "forward_paged_all_logits end_pos",
+            })?;
+        if end_pos > block_table.num_tokens() {
+            return Err(FerrumError::OutOfBounds {
+                message: format!(
+                    "forward_paged_all_logits range {start_pos}..{end_pos} exceeds BlockTable {}",
+                    block_table.num_tokens()
+                ),
+            });
+        }
+        for &tok in token_ids {
+            if (tok as usize) >= vocab_size {
+                return Err(FerrumError::OutOfBounds {
+                    message: format!("token ID {tok} >= vocab_size {vocab_size}"),
+                });
+            }
+        }
+
+        let bids = block_table.physical_block_ids();
+        let flat_positions: Vec<u32> = (start_pos..end_pos).map(|p| p as u32).collect();
+        let token_seq_ids = vec![0u32; seq_len];
+        let bt_offsets = [0u32];
+        let bt_lens = [bids.len() as u32];
+        let logit_indices: Vec<u32> = (0..seq_len as u32).collect();
+
+        let opt = self.opt_config.borrow().clone();
+        let use_fused = opt.enable_kernel_fusion && self.config.head_dim() <= 256;
+        let sm_count = self.ctx.sm_count() as usize;
+        let splitk_num = if use_fused
+            && opt.enable_splitk_attention
+            && opt.splitk_partitions > 1
+            && seq_len * self.config.num_attention_heads < sm_count
+        {
+            opt.splitk_partitions
+        } else {
+            1
+        };
+
+        let mut scratch_guard = self.scratch.borrow_mut();
+        let need_alloc = scratch_guard.as_ref().is_none_or(|s| {
+            s.seq_len != seq_len || s.logit_rows != seq_len || s.max_splits < splitk_num
+        });
+        if need_alloc {
+            self.stream.synchronize()?;
+            *scratch_guard = Some(GpuScratch::allocate(
+                &self.ctx,
+                &self.config,
+                self.compute_dtype,
+                seq_len,
+                seq_len,
+                splitk_num.max(opt.splitk_partitions.max(1)),
+                &self.stream,
+            )?);
+        }
+        let s = scratch_guard.as_mut().expect("scratch allocated");
+
+        let mut meta_guard = self.eager_meta.borrow_mut();
+        let bt_needed = bids.len().max(1);
+        let need_meta = meta_guard.as_ref().is_none_or(|m| {
+            m.tokens_len != seq_len
+                || m.seqs_len != 1
+                || m.bt_len < bt_needed
+                || m.logits_len != seq_len
+        });
+        if need_meta {
+            self.stream.synchronize()?;
+            *meta_guard = Some(PersistentRaggedMeta::allocate(
+                &self.ctx,
+                seq_len,
+                1,
+                bt_needed.next_power_of_two().max(64),
+                seq_len,
+                &self.stream,
+            )?);
+        }
+        let pm = meta_guard.as_mut().expect("eager meta allocated");
+        pm.token_ids
+            .upload_exact_or_pad(token_ids, 0, &self.stream)?;
+        pm.positions
+            .upload_exact_or_pad(&flat_positions, 0, &self.stream)?;
+        pm.token_seq_ids
+            .upload_exact_or_pad(&token_seq_ids, u32::MAX, &self.stream)?;
+        pm.bt_offsets
+            .upload_exact_or_pad(&bt_offsets, 0, &self.stream)?;
+        pm.bt_lens.upload_exact_or_pad(&bt_lens, 0, &self.stream)?;
+        pm.flat_block_tables.upload_prefix(&bids, &self.stream)?;
+        pm.logit_row_indices
+            .upload_exact_or_pad(&logit_indices, 0, &self.stream)?;
+
+        self.enqueue_paged_batch_kernels(
+            &pm.token_ids.dev,
+            &pm.positions.dev,
+            pm.as_ragged_meta(),
+            Some(&pm.logit_row_indices.dev),
+            s,
+            pool,
+            seq_len,
+            seq_len,
+            use_fused,
+            splitk_num,
+            &self.stream,
+        )?;
+        s.logits.copy_to_host_f32(&self.stream)
+    }
+
     /// Executes a packed ragged batch of variable-length chunked prefills and decode tokens
     /// on GPU in ONE batched pass (sharing all `cuBLAS GemmEx` weight reads across sequences!).
     pub fn forward_paged_batch(
@@ -2012,6 +2144,17 @@ impl CudaQwen2Engine {
         Ok(trace.last_token_logits)
     }
 
+    /// Runs GPU forward pass over `token_ids`, populating `cache` and returning **all**
+    /// token logits flattened as `[token_ids.len() * vocab_size]` (for perplexity & speculative verification).
+    pub fn forward_all_logits(
+        &self,
+        token_ids: &[u32],
+        cache: &mut GpuKvCache,
+    ) -> Result<Vec<f32>> {
+        let (_, all_logits) = self.forward_internal_ex(token_ids, cache, false, true)?;
+        Ok(all_logits)
+    }
+
     /// Runs GPU forward pass and downloads per-layer hidden states + logits for P03-T04 verification.
     pub fn forward_with_trace(
         &self,
@@ -2027,6 +2170,17 @@ impl CudaQwen2Engine {
         cache: &mut GpuKvCache,
         capture_trace: bool,
     ) -> Result<ForwardTrace> {
+        let (trace, _) = self.forward_internal_ex(token_ids, cache, capture_trace, false)?;
+        Ok(trace)
+    }
+
+    fn forward_internal_ex(
+        &self,
+        token_ids: &[u32],
+        cache: &mut GpuKvCache,
+        capture_trace: bool,
+        return_all_logits: bool,
+    ) -> Result<(ForwardTrace, Vec<f32>)> {
         if token_ids.is_empty() {
             return Err(FerrumError::invalid_input(
                 "GPU forward pass requires at least one token ID",
@@ -2073,10 +2227,11 @@ impl CudaQwen2Engine {
         let positions_gpu =
             DeviceBuffer::from_host_slice(Arc::clone(&self.ctx), &positions_host, &self.stream)?;
 
+        let target_logit_rows = if return_all_logits { seq_len } else { 1 };
         let mut scratch_guard = self.scratch.borrow_mut();
         let need_alloc = scratch_guard
             .as_ref()
-            .is_none_or(|s| s.seq_len != seq_len || s.logit_rows != 1);
+            .is_none_or(|s| s.seq_len != seq_len || s.logit_rows != target_logit_rows);
         if need_alloc {
             // Synchronize before dropping old scratch buffers in case any async work used them.
             self.stream.synchronize()?;
@@ -2085,7 +2240,7 @@ impl CudaQwen2Engine {
                 &self.config,
                 self.compute_dtype,
                 seq_len,
-                1,
+                target_logit_rows,
                 1,
                 &self.stream,
             )?);
@@ -2339,37 +2494,53 @@ impl CudaQwen2Engine {
             Vec::new()
         };
 
-        // 4. Slice last token [1, hidden] and run LM head -> [vocab_size]
-        self.kernels.slice_row(
-            &s.norm,
-            &mut s.last_hidden,
-            seq_len,
-            hidden,
-            seq_len - 1,
-            &self.stream,
-        )?;
-        self.cublas.linear_nt(
-            &s.last_hidden,
-            &self.lm_head,
-            &mut s.logits,
-            1,
-            hidden,
-            vocab_size,
-            &self.stream,
-        )?;
-
-        // Download final logits (synchronizes `self.stream`, so `token_ids_gpu` and
-        // `positions_gpu` are guaranteed complete before they drop at end of function!).
-        let last_token_logits = s.logits.copy_to_host_f32(&self.stream)?;
+        // 4. LM head projection on either all tokens (`return_all_logits`) or final token only.
+        let (last_token_logits, all_logits) = if return_all_logits {
+            self.cublas.linear_nt(
+                &s.norm,
+                &self.lm_head,
+                &mut s.logits,
+                seq_len,
+                hidden,
+                vocab_size,
+                &self.stream,
+            )?;
+            let all = s.logits.copy_to_host_f32(&self.stream)?;
+            let last = all[(seq_len - 1) * vocab_size..seq_len * vocab_size].to_vec();
+            (last, all)
+        } else {
+            self.kernels.slice_row(
+                &s.norm,
+                &mut s.last_hidden,
+                seq_len,
+                hidden,
+                seq_len - 1,
+                &self.stream,
+            )?;
+            self.cublas.linear_nt(
+                &s.last_hidden,
+                &self.lm_head,
+                &mut s.logits,
+                1,
+                hidden,
+                vocab_size,
+                &self.stream,
+            )?;
+            let last = s.logits.copy_to_host_f32(&self.stream)?;
+            (last, Vec::new())
+        };
         cache.advance_seq_len(seq_len)?;
 
-        Ok(ForwardTrace {
-            seq_len,
-            embedding_hidden,
-            layer_outputs,
-            final_norm_hidden,
-            last_token_logits,
-        })
+        Ok((
+            ForwardTrace {
+                seq_len,
+                embedding_hidden,
+                layer_outputs,
+                final_norm_hidden,
+                last_token_logits,
+            },
+            all_logits,
+        ))
     }
 }
 

@@ -1006,3 +1006,243 @@ fn p07_t03_cuda_graph_decode_buckets_eager_fallback_cancellation_and_pool_swap()
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn p08_t02_quantized_cuda_matches_quantized_cpu_and_runs_decode_graph() {
+    use ferrum_engine::{QuantizedCpuQwen2Engine, QuantizedCudaQwen2Engine, QuantizedWeightConfig};
+    use ferrum_kv::{BlockAllocator, BlockTable};
+    use ferrum_tensor::QuantScheme;
+
+    let dir = std::env::temp_dir().join("ferrum_p08_t02_quant_cuda");
+    let cfg = tiny_test_qwen2_config(); // hidden=16, inter=24, vocab=32
+    write_synthetic_qwen2_checkpoint(&dir, &cfg, DType::F32, 77).expect("write synth");
+    let weights = load_qwen2_weights(&dir, &cfg, WeightLoadDType::F32).expect("load");
+
+    for scheme in [
+        QuantScheme::Int8PerRow,
+        QuantScheme::Int4Groupwise { group_size: 8 },
+    ] {
+        let qcfg = QuantizedWeightConfig {
+            scheme,
+            quantize_lm_head: true,
+        };
+        let cpu_eng = QuantizedCpuQwen2Engine::from_weights(&weights, qcfg).expect("cpu q");
+        let gpu_eng =
+            QuantizedCudaQwen2Engine::from_weights(&weights, 0, DType::F32, qcfg).expect("gpu q");
+
+        // 1. Contiguous prefill + decode parity vs CPU quantized reference.
+        let prompt = [1u32, 5, 9, 12];
+        let mut c_cpu = cpu_eng.create_kv_cache(16).expect("c_cpu");
+        let mut c_gpu = gpu_eng.create_kv_cache(16).expect("c_gpu");
+        let l_cpu0 = cpu_eng
+            .forward_prefill(&prompt, &mut c_cpu)
+            .expect("cpu pre");
+        let l_gpu0 = gpu_eng
+            .forward_prefill(&prompt, &mut c_gpu)
+            .expect("gpu pre");
+        let tol = if matches!(scheme, QuantScheme::Int4Groupwise { .. }) {
+            5e-3_f32 // GPU stores W4 scales in FP16 while CPU stores FP32
+        } else {
+            1e-4_f32
+        };
+        assert!(
+            max_abs_diff(&l_cpu0, &l_gpu0) < tol,
+            "{:?} prefill diff {}",
+            scheme,
+            max_abs_diff(&l_cpu0, &l_gpu0)
+        );
+
+        let l_cpu1 = cpu_eng.forward_decode(7, &mut c_cpu).expect("cpu dec");
+        let l_gpu1 = gpu_eng.forward_decode(7, &mut c_gpu).expect("gpu dec");
+        assert!(
+            max_abs_diff(&l_cpu1, &l_gpu1) < tol,
+            "{:?} decode diff {}",
+            scheme,
+            max_abs_diff(&l_cpu1, &l_gpu1)
+        );
+
+        // 2. Paged prefill (eager) + paged decode (CUDA Graph bucket 1!) parity.
+        let mut alloc = BlockAllocator::new(16, 4).expect("alloc");
+        let mut pool = gpu_eng.create_paged_kv_pool(16, 4).expect("pool");
+        let mut bt = BlockTable::new(4).expect("bt");
+        alloc
+            .append_tokens_plan(&mut bt, prompt.len())
+            .expect("app");
+        let l_p0 = gpu_eng
+            .forward_paged_single(&prompt, 0, &bt, &mut pool)
+            .expect("paged pre");
+        assert!(max_abs_diff(&l_gpu0, &l_p0) < 2e-4);
+
+        alloc.append_tokens_plan(&mut bt, 1).expect("app1");
+        let l_p1 = gpu_eng
+            .forward_paged_single(&[7], prompt.len(), &bt, &mut pool)
+            .expect("paged dec graph");
+        assert!(max_abs_diff(&l_gpu1, &l_p1) < 2e-4);
+        let st = gpu_eng.graph_stats();
+        assert_eq!(st.captures, 1, "quantized decode bucket 1 captured");
+        assert_eq!(st.replays, 1, "quantized decode bucket 1 replayed");
+
+        let fence = gpu_eng.record_kv_fence().expect("fence");
+        alloc.free_table(&mut bt, Some(fence)).expect("free");
+        gpu_eng.synchronize().expect("sync");
+        let _ = alloc.poll_reclaim().expect("reclaim");
+        assert_eq!(alloc.stats().allocated_blocks, 0);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn p08_t03_cuda_paged_speculative_greedy_rejection_and_rollback_zero_leaks() {
+    use ferrum_engine::{
+        AdaptiveDraftConfig, DraftLengthPolicy, PagedCudaSpecBackend, QuantizedCudaQwen2Engine,
+        QuantizedPagedCudaSpecBackend, QuantizedWeightConfig, SamplingParams, SpeculativeConfig,
+        SpeculativeMode, generate_speculative, generate_tokens,
+    };
+    use ferrum_kv::BlockAllocator;
+    use ferrum_tensor::QuantScheme;
+
+    let dir_t = std::env::temp_dir().join("ferrum_p08_t03_cuda_spec_t");
+    let dir_d = std::env::temp_dir().join("ferrum_p08_t03_cuda_spec_d");
+    let cfg_t = tiny_test_qwen2_config(); // 2 layers, vocab=32
+    let mut cfg_d = tiny_test_qwen2_config();
+    cfg_d.num_hidden_layers = 1; // 1-layer mismatched draft forces rollbacks across block_size=4!
+
+    write_synthetic_qwen2_checkpoint(&dir_t, &cfg_t, DType::F32, 303).expect("wt");
+    write_synthetic_qwen2_checkpoint(&dir_d, &cfg_d, DType::F32, 404).expect("wd");
+    let w_t = load_qwen2_weights(&dir_t, &cfg_t, WeightLoadDType::F32).expect("lt");
+    let w_d = load_qwen2_weights(&dir_d, &cfg_d, WeightLoadDType::F32).expect("ld");
+
+    let target_eng = CudaQwen2Engine::from_weights(&w_t, 0, DType::F32).expect("target");
+    let draft_eng = CudaQwen2Engine::from_weights(&w_d, 0, DType::F32).expect("draft");
+    let q_draft_eng = QuantizedCudaQwen2Engine::from_weights(
+        &w_t,
+        0,
+        DType::F32,
+        QuantizedWeightConfig {
+            scheme: QuantScheme::Int4Groupwise { group_size: 8 },
+            quantize_lm_head: true,
+        },
+    )
+    .expect("q_draft");
+
+    let prompt = [2u32, 6, 10, 14, 18];
+    let max_new = 22usize;
+
+    // Non-speculative GPU baseline greedy tokens.
+    let base = generate_tokens(
+        &target_eng,
+        &prompt,
+        &SamplingParams::greedy(max_new, vec![]),
+        64,
+    )
+    .expect("base");
+
+    // 1. Paged CUDA mismatched draft with `block_size = 4` (forces cross-block KV rollbacks!).
+    let mut t_alloc = BlockAllocator::new(32, 4).expect("ta");
+    let mut d_alloc = BlockAllocator::new(32, 4).expect("da");
+    let mut t_pool = target_eng.create_paged_kv_pool(32, 4).expect("tp");
+    let mut d_pool = draft_eng.create_paged_kv_pool(32, 4).expect("dp");
+    {
+        let mut t_be =
+            PagedCudaSpecBackend::new(&target_eng, &mut t_alloc, &mut t_pool).expect("tbe");
+        let mut d_be =
+            PagedCudaSpecBackend::new(&draft_eng, &mut d_alloc, &mut d_pool).expect("dbe");
+        let res = generate_speculative(
+            &mut d_be,
+            &mut t_be,
+            &prompt,
+            &SpeculativeConfig {
+                mode: SpeculativeMode::Greedy,
+                draft_policy: DraftLengthPolicy::Fixed(5),
+                max_new_tokens: max_new,
+                seed: 0,
+                eos_token_ids: vec![],
+            },
+        )
+        .expect("spec paged");
+        assert_eq!(
+            res.generated_tokens, base.generated_tokens,
+            "CUDA paged speculative greedy MUST match baseline 100%"
+        );
+        assert!(res.stats.kv_rollback_events > 0);
+        assert!(
+            res.stats.paged_blocks_freed_on_rollback > 0,
+            "expected cross-block rollback to free physical KV blocks!"
+        );
+        t_be.release_all().expect("rel t");
+        d_be.release_all().expect("rel d");
+    }
+    assert_eq!(t_alloc.stats().allocated_blocks, 0, "0 target KV leaks");
+    assert_eq!(d_alloc.stats().allocated_blocks, 0, "0 draft KV leaks");
+
+    // 2. Paged CUDA W4A16 quantized draft + Adaptive K + Stochastic Rejection Sampling smoke check!
+    let mut qd_alloc = BlockAllocator::new(32, 4).expect("qda");
+    let mut qd_pool = q_draft_eng.create_paged_kv_pool(32, 4).expect("qdp");
+    {
+        let mut t_be =
+            PagedCudaSpecBackend::new(&target_eng, &mut t_alloc, &mut t_pool).expect("tbe2");
+        let mut d_be =
+            QuantizedPagedCudaSpecBackend::new(&q_draft_eng, &mut qd_alloc, &mut qd_pool)
+                .expect("qdbe");
+        let res_g = generate_speculative(
+            &mut d_be,
+            &mut t_be,
+            &prompt,
+            &SpeculativeConfig {
+                mode: SpeculativeMode::Greedy,
+                draft_policy: DraftLengthPolicy::Adaptive(AdaptiveDraftConfig::default()),
+                max_new_tokens: max_new,
+                seed: 0,
+                eos_token_ids: vec![],
+            },
+        )
+        .expect("spec adaptive");
+        assert_eq!(res_g.generated_tokens, base.generated_tokens);
+        t_be.release_all().expect("rel t2");
+        d_be.release_all().expect("rel qd");
+    }
+    assert_eq!(t_alloc.stats().allocated_blocks, 0);
+    assert_eq!(qd_alloc.stats().allocated_blocks, 0);
+
+    // 3. Stochastic rejection sampling end-to-end deterministic seed check on GPU paged KV.
+    {
+        let mut t1 = PagedCudaSpecBackend::new(&target_eng, &mut t_alloc, &mut t_pool).expect("t1");
+        let mut d1 = QuantizedPagedCudaSpecBackend::new(&q_draft_eng, &mut qd_alloc, &mut qd_pool)
+            .expect("d1");
+        let stoch_cfg = SpeculativeConfig {
+            mode: SpeculativeMode::StochasticRejection {
+                temperature: 0.8,
+                top_k: 12,
+                top_p: 0.9,
+            },
+            draft_policy: DraftLengthPolicy::Fixed(4),
+            max_new_tokens: 16,
+            seed: 42,
+            eos_token_ids: vec![],
+        };
+        let r1 = generate_speculative(&mut d1, &mut t1, &prompt, &stoch_cfg).expect("s1");
+        t1.release_all().expect("r1t");
+        d1.release_all().expect("r1d");
+
+        let mut t2 = PagedCudaSpecBackend::new(&target_eng, &mut t_alloc, &mut t_pool).expect("t2");
+        let mut d2 = QuantizedPagedCudaSpecBackend::new(&q_draft_eng, &mut qd_alloc, &mut qd_pool)
+            .expect("d2");
+        let r2 = generate_speculative(&mut d2, &mut t2, &prompt, &stoch_cfg).expect("s2");
+        t2.release_all().expect("r2t");
+        d2.release_all().expect("r2d");
+
+        assert_eq!(
+            r1.generated_tokens, r2.generated_tokens,
+            "seeded stochastic rejection reproducible"
+        );
+        assert_eq!(r1.generated_tokens.len(), 16);
+    }
+    assert_eq!(t_alloc.stats().allocated_blocks, 0);
+    assert_eq!(qd_alloc.stats().allocated_blocks, 0);
+
+    let _ = fs::remove_dir_all(&dir_t);
+    let _ = fs::remove_dir_all(&dir_d);
+}

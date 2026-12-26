@@ -101,6 +101,20 @@ impl CpuKvCache {
         self.seq_len = 0;
     }
 
+    /// Rolls logical sequence length back to `target_len` (`<= self.seq_len`) for speculative decoding.
+    pub fn truncate(&mut self, target_len: usize) -> Result<()> {
+        if target_len > self.seq_len {
+            return Err(FerrumError::OutOfBounds {
+                message: format!(
+                    "CPU KV cache truncate target_len ({target_len}) exceeds current seq_len ({})",
+                    self.seq_len
+                ),
+            });
+        }
+        self.seq_len = target_len;
+        Ok(())
+    }
+
     /// Validates that appending `new_tokens` starting at `self.seq_len` fits inside `max_seq_len`.
     pub fn validate_append(&self, new_tokens: usize) -> Result<usize> {
         let end = self
@@ -281,6 +295,20 @@ impl GpuKvCache {
     /// Resets logical sequence length to `0` without reallocating VRAM.
     pub fn reset(&mut self) {
         self.seq_len = 0;
+    }
+
+    /// Rolls logical sequence length back to `target_len` (`<= self.seq_len`) for speculative decoding.
+    pub fn truncate(&mut self, target_len: usize) -> Result<()> {
+        if target_len > self.seq_len {
+            return Err(FerrumError::OutOfBounds {
+                message: format!(
+                    "GPU KV cache truncate target_len ({target_len}) exceeds current seq_len ({})",
+                    self.seq_len
+                ),
+            });
+        }
+        self.seq_len = target_len;
+        Ok(())
     }
 
     /// Validates that appending `new_tokens` starting at `self.seq_len` fits inside `max_seq_len`.

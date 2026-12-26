@@ -700,6 +700,17 @@ impl CpuQwen2Engine {
         Ok(trace.last_token_logits)
     }
 
+    /// Runs forward pass over `token_ids`, populating `cache` and returning **every** token's
+    /// logits flattened as `[token_ids.len() * vocab_size]` (used for perplexity and speculative verification).
+    pub fn forward_all_logits(
+        &self,
+        token_ids: &[u32],
+        cache: &mut CpuKvCache,
+    ) -> Result<Vec<f32>> {
+        let (_, all_logits) = self.forward_internal_ex(token_ids, cache, false, true)?;
+        Ok(all_logits)
+    }
+
     /// Runs forward pass while capturing embedding, every layer's post-residual hidden
     /// state, final norm state, and final logits for P03-T04 differential verification.
     pub fn forward_with_trace(
@@ -716,6 +727,17 @@ impl CpuQwen2Engine {
         cache: &mut CpuKvCache,
         capture_trace: bool,
     ) -> Result<ForwardTrace> {
+        let (trace, _) = self.forward_internal_ex(token_ids, cache, capture_trace, false)?;
+        Ok(trace)
+    }
+
+    fn forward_internal_ex(
+        &self,
+        token_ids: &[u32],
+        cache: &mut CpuKvCache,
+        capture_trace: bool,
+        return_all_logits: bool,
+    ) -> Result<(ForwardTrace, Vec<f32>)> {
         if token_ids.is_empty() {
             return Err(FerrumError::invalid_input(
                 "forward pass requires at least one token ID",
@@ -948,31 +970,51 @@ impl CpuQwen2Engine {
             Vec::new()
         };
 
-        // 4. LM head projection on the last token [1, hidden] @ [vocab_size, hidden]^T -> [vocab_size]
-        let last_hidden = &norm_buf[(seq_len - 1) * hidden..seq_len * hidden];
+        // 4. LM head projection on either all tokens (`return_all_logits`) or strictly the final token.
         let lm_weight = self.lm_head.as_deref().unwrap_or(&self.embed_tokens);
-        let mut last_token_logits = vec![0.0_f32; vocab_size];
-        linear_nt_into(
-            last_hidden,
-            lm_weight,
-            None,
-            &mut last_token_logits,
-            1,
-            hidden,
-            vocab_size,
-        );
+        let (last_token_logits, all_logits) = if return_all_logits {
+            let mut all = vec![0.0_f32; seq_len * vocab_size];
+            linear_nt_into(
+                &norm_buf, lm_weight, None, &mut all, seq_len, hidden, vocab_size,
+            );
+            let last = all[(seq_len - 1) * vocab_size..seq_len * vocab_size].to_vec();
+            (last, all)
+        } else {
+            let last_hidden = &norm_buf[(seq_len - 1) * hidden..seq_len * hidden];
+            let mut last = vec![0.0_f32; vocab_size];
+            linear_nt_into(
+                last_hidden,
+                lm_weight,
+                None,
+                &mut last,
+                1,
+                hidden,
+                vocab_size,
+            );
+            (last, Vec::new())
+        };
 
-        Ok(ForwardTrace {
-            seq_len,
-            embedding_hidden,
-            layer_outputs,
-            final_norm_hidden,
-            last_token_logits,
-        })
+        Ok((
+            ForwardTrace {
+                seq_len,
+                embedding_hidden,
+                layer_outputs,
+                final_norm_hidden,
+                last_token_logits,
+            },
+            all_logits,
+        ))
     }
 }
 
-fn rms_norm_rows(x: &[f32], weight: &[f32], out: &mut [f32], rows: usize, hidden: usize, eps: f32) {
+pub(crate) fn rms_norm_rows(
+    x: &[f32],
+    weight: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+) {
     let inv_h = 1.0_f32 / (hidden as f32);
     for r in 0..rows {
         let row = &x[r * hidden..(r + 1) * hidden];
@@ -986,7 +1028,7 @@ fn rms_norm_rows(x: &[f32], weight: &[f32], out: &mut [f32], rows: usize, hidden
 }
 
 /// Cache-friendly contiguous dot-product linear layer: `Y[M, N] = X[M, K] @ W[N, K]^T (+ bias)`.
-fn linear_nt_into(
+pub(crate) fn linear_nt_into(
     x: &[f32],
     w: &[f32],
     bias: Option<&[f32]>,
@@ -1009,7 +1051,7 @@ fn linear_nt_into(
     }
 }
 
-fn transpose_shd_to_hsd(
+pub(crate) fn transpose_shd_to_hsd(
     src: &[f32],
     dst: &mut [f32],
     seq_len: usize,
@@ -1025,7 +1067,7 @@ fn transpose_shd_to_hsd(
     }
 }
 
-fn apply_rope_inplace(
+pub(crate) fn apply_rope_inplace(
     x: &mut [f32],
     heads: usize,
     seq_len: usize,
@@ -1067,7 +1109,7 @@ fn apply_rope_inplace(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn causal_gqa_attention_from_cache(
+pub(crate) fn causal_gqa_attention_from_cache(
     q: &[f32],
     k_cache: &[f32],
     v_cache: &[f32],
