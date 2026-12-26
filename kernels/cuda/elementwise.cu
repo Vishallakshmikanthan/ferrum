@@ -49,3 +49,29 @@ extern "C" __global__ void ferrum_silu_mul_f32(
         out[idx] = silu_g * up[idx];
     }
 }
+
+// Vectorized 128-bit (`float4`) streaming VRAM copy kernel for empirical
+// peak DRAM bandwidth measurement (P07-T01 Roofline baseline).
+extern "C" __global__ void ferrum_mem_copy_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    unsigned long long n
+) {
+    unsigned long long vec_n = n >> 2;
+    unsigned long long idx =
+        (unsigned long long)blockIdx.x * (unsigned long long)blockDim.x +
+        (unsigned long long)threadIdx.x;
+    unsigned long long stride =
+        (unsigned long long)gridDim.x * (unsigned long long)blockDim.x;
+
+    const float4* src4 = reinterpret_cast<const float4*>(src);
+    float4* dst4 = reinterpret_cast<float4*>(dst);
+    for (unsigned long long i = idx; i < vec_n; i += stride) {
+        dst4[i] = src4[i];
+    }
+
+    unsigned long long tail_start = vec_n << 2;
+    for (unsigned long long i = tail_start + idx; i < n; i += stride) {
+        dst[i] = src[i];
+    }
+}
