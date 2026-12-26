@@ -2,7 +2,7 @@
 
 A research-grade local LLM inference runtime built from first principles in **Rust** (host control plane, safety, scheduling, serving) and **CUDA C++** (custom GPU kernels), with **Python** used strictly as a differential test oracle and optional client.
 
-> **Current Maturity**: Phases **P00 (Environment)** through **P10 (Distributed Inference Research)** are implemented and verified, awaiting P10 gate review (stable runtime verified on RTX 5070 `sm_120`; P10-T03 multi-GPU/NIXL/NCCL honestly marked **BLOCKED** on single-GPU Windows). P08 adds weight-only `INT8`/`INT4` (`W4A16` decode `B = 1`: `249.6 -> 423.3 tok/s`, `1.70x`), live Blackwell `FP8`/`NVFP4` probes, and lossless speculative decoding (`W8A16` draft: up to `1.18x`; `W4A16` draft is an honest negative at `0.73x-0.86x`). P09 evaluates NVIDIA's alpha `cutile-rs` and `cuda-oxide v0.5.0` + Lean 4 `#[verify]` proofs strictly isolated under `experiments/cuda-rust/`. P10 evaluates disaggregated prefill/decode KV transfer over loopback TCP (bit-for-bit greedy & seeded parity, SHA-256, model identity, mid-stream cancellation, `0` KV leaks), tenant-scoped cache-aware routing, circuit breakers, bounded retries, idempotency, a labeled `3P+3D` discrete-event simulator (`2.62x` simulated prefix hit rate — never claimed as multi-GPU hardware), and an automated P10-T03 hardware readiness audit strictly isolated under `experiments/distributed/`. FERRUM's stable runtime serves concurrent multi-tenant OpenAI-compatible HTTP/SSE clients on local `Qwen/Qwen2.5-0.5B-Instruct` (`BF16`) with vertical kernel fusion, warp-cooperative Split-K FlashDecoding, `cuBLASLt` autotuning, fixed-bucket `[1, 2, 4, 8]` decode CUDA Graphs, continuous batching, chunked prefill, and Automatic Prefix Caching — achieving **`191.1 tok/s`** standalone `B = 1` decode (**`1.82x`** vs P06, **`3.23x`** at `ctx = 1024`, **`4.93x`** vs HuggingFace Transformers eager), **`1,024.3 tok/s`** at `B = 8` (**`max_logit_diff = 0.0`** graph vs eager, **`147x`** lower host dispatch on `nsys`), **`604.1 out/s`** on the 16-request heterogeneous scheduling trace (**`5.40x`** vs P06 Sequential, `TTFT p95 = 71.4 ms`, `100%` SLO), **`895.2 out/s`** at `C = 8` live HTTP/SSE (`201.9 out/s` / `4.91 ms` TPOT at `C = 1`, `0.0%` errors), **`0` KV leaks**, and **`0` `compute-sanitizer` memcheck/racecheck findings**.
+> **Current Maturity**: Phases **P00 (Environment)** through **P11 (Release & Recruitment Evidence)** are implemented and verified (`108` CPU tests, `122` CUDA tests, `13` isolated P10 distributed tests, `0` Clippy warnings, `0` `compute-sanitizer` findings, `0` KV leaks), stopped at the final **P11 Release Gate** awaiting owner fresh-checkout reproduction and explicit approval before tagging `v0.1.0`. Read the script-generated [benchmarks/REPORT.md](benchmarks/REPORT.md), [docs/CASE_STUDY.md](docs/CASE_STUDY.md), [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), [docs/MODEL_SUPPORT.md](docs/MODEL_SUPPORT.md), [docs/INSTALL.md](docs/INSTALL.md), and [docs/INTERVIEW_GUIDE.md](docs/INTERVIEW_GUIDE.md). FERRUM is a research-grade local runtime (not a production replacement for vLLM) serving concurrent multi-tenant OpenAI-compatible HTTP/SSE clients on pinned `Qwen/Qwen2.5-0.5B-Instruct` (`BF16`) with vertical kernel fusion, warp-cooperative Split-K FlashDecoding (`9.57x` at `B=1, T=2048`), `cuBLASLt` autotuning, fixed-bucket `[1, 2, 4, 8]` decode CUDA Graphs (`191.1 tok/s` `B=1`, `1,024.3 tok/s` `B=8`, `4.93x` vs HuggingFace eager, `147x` lower host dispatch on `nsys`), continuous batching + chunked prefill (`895.2 out/s` live HTTP/SSE at `C=8`, `0.0%` errors), weight-only `W4A16` decode (`423.3 tok/s` `B=1`; honest negative at `B=8`), lossless adaptive `W8A16` speculative decoding (`1.18x`), isolated P09 native CUDA Rust (`experiments/cuda-rust/`), and isolated P10 disaggregated loopback TCP / routing research (`experiments/distributed/`, with real multi-GPU/NIXL/NCCL honestly marked **BLOCKED** on single-GPU Windows).
 
 ## Feature Matrix (Honest Status)
 
@@ -29,19 +29,26 @@ A research-grade local LLM inference runtime built from first principles in **Ru
 | **P08** | Weight-only INT8/INT4 quantization, fused `W8A16`/`W4A16` CUDA kernels, Blackwell `FP8`/`NVFP4` `cuBLASLt` probes, speculative decoding (greedy + exact rejection sampling), paged KV rollback, adaptive draft length | **Implemented & Verified** | BF16 PPL `104.34` (HF `104.57`); `W8` `103.51`; `W4 G64` `131.29`; fused `W4A16` `1.98x` linear / `2.18x` LM head at `M=1`; E2E `B=1` `423.3 tok/s`; `W8A16` draft `1.12x-1.18x` lossless; `W4A16` draft and `B=8` `W4A16` honest negatives; `0` KV leaks; **0 `compute-sanitizer` findings**. |
 | **P09** | Experimental native CUDA Rust (`cutile-rs`, `cuda-oxide v0.5.0`, Lean 4 `#[verify]` preview) isolated under `experiments/cuda-rust/` | **Implemented & Verified** (Alpha / Isolated) | Strictly excluded from stable build (`exclude = ["experiments"]`); `cuda-oxide` matches CUDA C++ within `0.1%–2%` (`341.2` vs `340.7 GB/s` DRAM `RMSNorm`); `cutile-rs` (`0` unsafe) `343.8 GB/s` `vector_add` / honest `1.38x–3.97x` slower `RMSNorm` + `167–334 ms` cold JIT; Lean 4 `v4.33.1` positive proofs (`0` PTX `trap;`) & compile-fail bug rejections; `6/6` sanitizer runs `0` findings; `cute-rs` CUTLASS compiler honestly **BLOCKED** on Windows. Not production-ready. |
 | **P10** | Disaggregated P/D loopback TCP KV transfer, cache-aware routing, health/retries/idempotency, labeled multi-worker simulation, multi-GPU/NIXL/NCCL audit (`experiments/distributed/`) | **Implemented & Verified** (T03 Hardware **BLOCKED**) | Strictly isolated `#![forbid(unsafe_code)]` workspace (`13/13` tests, `0` KV leaks); bit-for-bit greedy & seeded parity across independent physical block IDs; loopback TCP KV microbenchmark (`0.87 ms` @ `0.75 MiB` -> `22.23 ms` @ `12 MiB`, CPU loopback only); live failover + `IdempotencyLedger` + labeled `3P+3D` DES simulation (`2.62x` simulated prefix hit rate); real two-GPU, NIXL & NCCL TP honestly **BLOCKED** on single-GPU Windows (`p10_t03_hardware_audit.json`). |
-| P11 | Release hardening, benchmark report, threat model, interview guide | Planned | Mandatory before public release. |
+| **P11** | Release hardening, threat model, licenses/NOTICE, script-generated report & CSV, fuzz/stress suites, CPU+GPU CI, case study, interview guide, live demo (`scripts/demo.ps1`) | **Implemented & Verified** (Tag `v0.1.0` Withheld Pending Owner Gate) | `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` (`270` crates audited, `0` policy violations), `docs/{INSTALL,MODEL_SUPPORT,THREAT_MODEL,CASE_STUDY,INTERVIEW_GUIDE,RELEASE_CHECKLIST}.md`, `benchmarks/REPORT.md` + `p11_summary_metrics.csv`, deterministic Safetensors/JSON fuzz (`parser_fuzz`, `protocol_fuzz` — caught real `usize::MAX` config overflow bug!), `128`-req `stress_scheduler` (`0` leaks), live RTX 5070 `scripts/demo.ps1` PASS. |
 
-## Quick Start (Available Commands in P00–P10)
+## Quick Start (Available Commands in P00–P11)
 
 ```powershell
-# 1. Run all CPU checks (format, lint, 103 CPU tests — experiments/ strictly isolated)
+# 1. Run all CPU checks (format, lint, 108 CPU tests incl. parser fuzz & 128-req scheduler stress)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 
-# 2. Run live RTX 5070 CUDA checks (lint + 117 CUDA tests incl. fused ops, Split-K, cuBLASLt, CUDA Graphs, quantization, speculative, scheduler, server)
+# 2. Run live RTX 5070 CUDA checks (lint + 122 CUDA tests)
 cargo clippy --workspace --all-targets --features ferrum-cli/cuda -- -D warnings
 cargo test --workspace --features ferrum-cli/cuda --locked
+
+# 2b. Run one-command live RTX 5070 end-to-end demo (doctor -> inspect -> run -> serve -> OpenAI SDK -> bench -> 0 KV leaks)
+powershell -ExecutionPolicy Bypass -File scripts/demo.ps1
+
+# 2c. Regenerate consolidated benchmark report (MD + CSV) & dependency/license/unsafe policy audit
+py -3.13 scripts/generate_benchmark_report.py
+py -3.13 scripts/dependency_audit.py --strict --output benchmarks/results/p11_dependency_audit.json
 
 # 3. Run P07 optimization benchmarks (Roofline baseline, fusion + cuBLASLt autotune, P06 -> T02 -> T03 CUDA Graph ladder)
 cargo run --release --locked -p ferrum-engine --features cuda --example p07_profile -- --model models/qwen2.5-0.5b-instruct --output benchmarks/results/p07_baseline_profile.json
@@ -76,8 +83,15 @@ cargo build --release --locked -p ferrum-cli --features cuda
 ```
 
 ## Documentation and Learning Path
-- [docs/STATUS.md](docs/STATUS.md) — Current milestone status, gate checklists, and known warnings.
+- [docs/INSTALL.md](docs/INSTALL.md) — Fresh-checkout reproducible installation (CPU & CUDA) and verified CLI reference.
 - [docs/API.md](docs/API.md) — Documented OpenAI-compatible HTTP/SSE subset, `X-Ferrum-Tenant`, continuous batching defaults, `curl` & Python `openai` SDK examples.
+- [docs/MODEL_SUPPORT.md](docs/MODEL_SUPPORT.md) — Verified model/precision matrix and honest Known Limitations ledger.
+- [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) — STRIDE threat model, trust boundaries, concrete mitigations, and residual risks.
+- [benchmarks/REPORT.md](benchmarks/REPORT.md) — Script-generated consolidated benchmark report + [p11_summary_metrics.csv](benchmarks/results/p11_summary_metrics.csv).
+- [docs/CASE_STUDY.md](docs/CASE_STUDY.md) — Engineering case study (profiler-proven bottleneck, 3 failed/negative approaches, measured speedups, and trade-offs).
+- [docs/INTERVIEW_GUIDE.md](docs/INTERVIEW_GUIDE.md) — Technical systems Q&A and 10-minute owner-led live demo runbook.
+- [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) — Owner fresh-checkout verification checklist and pre-tag `v0.1.0` release gate.
+- [docs/STATUS.md](docs/STATUS.md) — Current milestone status, gate checklists, and known warnings.
 - [docs/learning/INDEX.md](docs/learning/INDEX.md) — Lesson index and cumulative progress table.
 - P00: [P00-T01](docs/learning/P00-T01-environment-and-hardware-probe.md), [P00-T02](docs/learning/P00-T02-workspace-doctor-and-manifest.md)
 - P01: [P01-T01](docs/learning/P01-T01-tensor-metadata-and-cpu-buffers.md), [P01-T02](docs/learning/P01-T02-cpu-reference-ops-and-pytorch-differential-tests.md), [P01-T03](docs/learning/P01-T03-backend-trait-and-typed-dispatch.md)
@@ -90,8 +104,9 @@ cargo build --release --locked -p ferrum-cli --features cuda
 - P08: [P08-T01](docs/learning/P08-T01-weight-only-int8-int4-quantization-and-perplexity.md), [P08-T02](docs/learning/P08-T02-fused-dequant-gemm-and-blackwell-fp8-nvfp4.md), [P08-T03](docs/learning/P08-T03-speculative-decoding-rejection-sampling-and-kv-rollback.md), [P08-T04](docs/learning/P08-T04-adaptive-drafting-and-p08-gate.md)
 - P09: [P09-T01](docs/learning/P09-T01-cuda-rust-releases-toolchain-and-hello-kernels.md), [P09-T02](docs/learning/P09-T02-rmsnorm-port-and-cuda-cpp-comparison.md), [P09-T03](docs/learning/P09-T03-lean-verification-and-cute-rs-preview.md)
 - P10: [P10-T01](docs/learning/P10-T01-disaggregated-prefill-decode-and-tcp-kv-transfer.md), [P10-T02](docs/learning/P10-T02-cache-aware-routing-health-retries-and-simulation.md), [P10-T03](docs/learning/P10-T03-multi-gpu-nixl-nccl-readiness-and-p10-gate.md)
+- P11: [P11-T01](docs/learning/P11-T01-release-docs-threat-model-license-and-limitations.md), [P11-T02](docs/learning/P11-T02-benchmark-report-ci-dependency-audit-fuzzing-and-stress.md), [P11-T03](docs/learning/P11-T03-case-study-interview-guide-and-release-gate.md)
 - [GLOSSARY.md](docs/learning/GLOSSARY.md), [ARCHITECTURE.md](docs/learning/ARCHITECTURE.md), [benchmarks/MANIFEST.md](benchmarks/MANIFEST.md)
-- ADRs: [0001](docs/adr/0001-p00-workspace-and-dynamic-cuda-driver-probe.md), [0002](docs/adr/0002-p01-tensor-storage-and-backend-trait.md), [0003](docs/adr/0003-p02-cuda-primary-context-cubin-and-memory-pool.md), [0004](docs/adr/0004-p03-qwen2-safetensors-tiled-online-softmax-and-mixed-precision.md), [0005](docs/adr/0005-p04-dedicated-worker-bounded-channels-and-openai-subset.md), [0006](docs/adr/0006-p05-paged-kv-block-allocator-attention-and-prefix-cache.md), [0007](docs/adr/0007-p06-ragged-batched-paged-attention-continuous-scheduler-and-chunked-prefill.md), [0008](docs/adr/0008-p07-hardware-aware-optimization-fusion-cublaslt-and-cuda-graphs.md), [0009](docs/adr/0009-p08-quantization-blackwell-fp8-nvfp4-and-speculative-decoding.md), [0010](docs/adr/0010-p09-experimental-cuda-rust-isolation-and-verification.md), [0011](docs/adr/0011-p10-disaggregated-kv-transfer-routing-and-multi-gpu-blockers.md)
+- ADRs: [0001](docs/adr/0001-p00-workspace-and-dynamic-cuda-driver-probe.md), [0002](docs/adr/0002-p01-tensor-storage-and-backend-trait.md), [0003](docs/adr/0003-p02-cuda-primary-context-cubin-and-memory-pool.md), [0004](docs/adr/0004-p03-qwen2-safetensors-tiled-online-softmax-and-mixed-precision.md), [0005](docs/adr/0005-p04-dedicated-worker-bounded-channels-and-openai-subset.md), [0006](docs/adr/0006-p05-paged-kv-block-allocator-attention-and-prefix-cache.md), [0007](docs/adr/0007-p06-ragged-batched-paged-attention-continuous-scheduler-and-chunked-prefill.md), [0008](docs/adr/0008-p07-hardware-aware-optimization-fusion-cublaslt-and-cuda-graphs.md), [0009](docs/adr/0009-p08-quantization-blackwell-fp8-nvfp4-and-speculative-decoding.md), [0010](docs/adr/0010-p09-experimental-cuda-rust-isolation-and-verification.md), [0011](docs/adr/0011-p10-disaggregated-kv-transfer-routing-and-multi-gpu-blockers.md), [0012](docs/adr/0012-p11-release-hardening-threat-model-and-verification-gate.md)
 
-## License
-Dual-licensed under MIT or Apache-2.0 (see workspace `Cargo.toml`).
+## License & Attribution
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) (see [NOTICE](NOTICE) for third-party crate, pinned model, and NVIDIA tooling notices).

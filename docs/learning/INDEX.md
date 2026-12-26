@@ -7,6 +7,13 @@ This index tracks every phase, task lesson, architecture reference, and decision
 - [Cumulative Architecture Map](ARCHITECTURE.md)
 - [Project Status and Phase Gates](../STATUS.md)
 - [Documented OpenAI-Compatible API Subset](../API.md)
+- [Reproducible Installation & Verified CLI Reference](../INSTALL.md)
+- [Model Support Table & Known Limitations](../MODEL_SUPPORT.md)
+- [STRIDE Threat Model](../THREAT_MODEL.md)
+- [Engineering Case Study](../CASE_STUDY.md)
+- [Technical Interview Guide & Owner-Led Demo](../INTERVIEW_GUIDE.md)
+- [v0.1.0 Pre-Tag Release Checklist](../RELEASE_CHECKLIST.md)
+- [Consolidated Benchmark Report (Script-Generated)](../../benchmarks/REPORT.md)
 - [Benchmark Manifest](../../benchmarks/MANIFEST.md)
 - [ADR 0001: Workspace Layout and Dynamic CUDA Driver API Probing](../adr/0001-p00-workspace-and-dynamic-cuda-driver-probe.md)
 - [ADR 0002: Tensor Storage Ownership, Contiguous-First Layout, and Backend Trait](../adr/0002-p01-tensor-storage-and-backend-trait.md)
@@ -19,6 +26,7 @@ This index tracks every phase, task lesson, architecture reference, and decision
 - [ADR 0009: Weight-Only Quantization, Fused Dequant GEMM, Blackwell FP8/NVFP4 Probes, and Speculative Decoding](../adr/0009-p08-quantization-blackwell-fp8-nvfp4-and-speculative-decoding.md)
 - [ADR 0010: Isolating Experimental Native CUDA Rust (`cutile-rs`, `cuda-oxide`, Lean 4 Preview) from FERRUM's Stable Runtime](../adr/0010-p09-experimental-cuda-rust-isolation-and-verification.md)
 - [ADR 0011: Isolating Phase P10 Disaggregated Inference Research, 2-Step Versioned KV Protocol, and Honest Multi-GPU/NIXL/NCCL Gate](../adr/0011-p10-disaggregated-kv-transfer-routing-and-multi-gpu-blockers.md)
+- [ADR 0012: Release Hardening, In-Repo Deterministic Fuzz/Stress Gates, Automated Benchmark Reporting, and Owner Tag Gate](../adr/0012-p11-release-hardening-threat-model-and-verification-gate.md)
 
 ## Progress Table
 
@@ -58,7 +66,9 @@ This index tracks every phase, task lesson, architecture reference, and decision
 | P09 | T01 | NVIDIA CUDA Rust releases, isolated workspaces, `cutile-rs` & `cuda-oxide` vector-add | [P09-T01](P09-T01-cuda-rust-releases-toolchain-and-hello-kernels.md) | verified | Passed (owner approved) |
 | P09 | T02 | Porting `RMSNorm` to `cuda-oxide` & `cutile-rs` and 3-way GPU benchmark vs CUDA C++ | [P09-T02](P09-T02-rmsnorm-port-and-cuda-cpp-comparison.md) | verified | Passed (owner approved) |
 | P09 | T03 | Compile-time Lean 4 `#[verify]` proofs, PTX trap elision & `cute-rs` Windows audit | [P09-T03](P09-T03-lean-verification-and-cute-rs-preview.md) | verified | Passed (owner approved) |
-| P10 | T01 | Disaggregated prefill/decode worker interfaces & versioned loopback TCP KV transfer | [P10-T01](P10-T01-disaggregated-prefill-decode-and-tcp-kv-transfer.md) | verified | Passed (awaiting owner review) |
-| P10 | T02 | Cache-aware routing, worker health circuit breakers, bounded retries, idempotency & labeled simulation | [P10-T02](P10-T02-cache-aware-routing-health-retries-and-simulation.md) | verified | Passed (awaiting owner review) |
-| P10 | T03 | Multi-GPU deployment, NIXL & NCCL Tensor Parallel readiness audit & P10 gate | [P10-T03](P10-T03-multi-gpu-nixl-nccl-readiness-and-p10-gate.md) | blocked (audit verified) | Passed w/ honest hardware BLOCKED (awaiting owner review) |
-| P11 | T01–T03 | Release and recruitment evidence | — | planned | Not started |
+| P10 | T01 | Disaggregated prefill/decode worker interfaces & versioned loopback TCP KV transfer | [P10-T01](P10-T01-disaggregated-prefill-decode-and-tcp-kv-transfer.md) | verified | Passed (owner approved) |
+| P10 | T02 | Cache-aware routing, worker health circuit breakers, bounded retries, idempotency & labeled simulation | [P10-T02](P10-T02-cache-aware-routing-health-retries-and-simulation.md) | verified | Passed (owner approved) |
+| P10 | T03 | Multi-GPU deployment, NIXL & NCCL Tensor Parallel readiness audit & P10 gate | [P10-T03](P10-T03-multi-gpu-nixl-nccl-readiness-and-p10-gate.md) | blocked (audit verified) | Passed w/ honest hardware BLOCKED (owner approved) |
+| P11 | T01 | Reproducible installation, CLI help, API & model matrices, threat model, license/NOTICE & limitations | [P11-T01](P11-T01-release-docs-threat-model-license-and-limitations.md) | verified | Passed (awaiting owner review) |
+| P11 | T02 | Benchmark report (MD+CSV), live demo script, CI CPU+GPU jobs, dependency audit, parser fuzzing & scheduler stress | [P11-T02](P11-T02-benchmark-report-ci-dependency-audit-fuzzing-and-stress.md) | verified | Passed (awaiting owner review) |
+| P11 | T03 | Engineering case study, interview guide, owner-led demo & pre-tag release gate (`v0.1.0` withheld) | [P11-T03](P11-T03-case-study-interview-guide-and-release-gate.md) | verified (tag withheld) | Awaiting owner fresh-checkout & tag approval |

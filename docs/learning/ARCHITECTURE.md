@@ -2,7 +2,7 @@
 
 This document tracks the implemented crate topology and runtime data flow as each phase completes. Planned phases are labeled clearly so implemented modules are never confused with future design proposals.
 
-## Implemented Topology (Phase P08)
+## Implemented Topology (Phases P00–P11)
 
 ```mermaid
 flowchart TD
@@ -63,7 +63,7 @@ flowchart TD
   PY3 -.->|"differential verification"| ENGINE
 ```
 
-## Crate Ownership and Safety Boundaries (P00–P10)
+## Crate Ownership and Safety Boundaries (P00–P11)
 
 | Crate / Dir | Path | `unsafe` Policy | Dependencies (Workspace) | Responsibility |
 | :--- | :--- | :--- | :--- | :--- |
@@ -80,3 +80,4 @@ flowchart TD
 | `python/client` & `python/bench` | `python/client/ferrum_client.py`, `python/bench/p07_triton_pytorch_compare.py` | Python client & external benchmark (non-runtime) | `openai 3.76.1`, `torch 2.12`, `transformers 5.27.1` (optional `triton`) | Official Python OpenAI SDK client + `--smoke-test` suite, and external PyTorch/HF/Triton P07-T04 benchmark harness. |
 | `experiments/cuda-rust` | `experiments/cuda-rust/{cutile-exp,oxide-exp,oxide-verify-exp}` | **Excluded from root workspace** (`exclude = ["experiments"]`); experimental alpha research only | Pinned `NVIDIA/cuda-rust` (`cutile-exp` @ `92b6886933` on Rust `1.101.0`; `oxide-exp` & `oxide-verify-exp` @ `cuda-oxide/v0.5.0` `32b93c104d` on Rust `1.99.1` + Lean `v4.33.1`) | Isolated native CUDA Rust evaluation: Tile IR (`cutile-rs`), SIMT Rust (`cuda-oxide`), 3-way `vector_add` & `RMSNorm` CUDA-event benchmarks vs CUDA C++, and compile-time Lean 4 `#[verify]` positive & negative proofs (`cute-rs` CUTLASS compiler honestly **BLOCKED** on Windows). |
 | `experiments/distributed` | `experiments/distributed/` (`ferrum-distributed`) | **Excluded from root workspace** (`exclude = ["experiments"]`); `#![forbid(unsafe_code)]`; research only | Pinned Rust `1.101.0`, path deps on `ferrum-core`/`kv`/`model`/`engine`, `tokio`, `sha2`, `serde` | Isolated Phase P10 distributed inference research: `PrefillWorker`/`DecodeWorker` interfaces, 2-step versioned `FKVT`/`FAKV` loopback TCP KV transfer with SHA-256 & cancellation, tenant-scoped `CacheAwareRouter`, `WorkerHealthTracker` circuit breakers, bounded retries, `IdempotencyLedger`, labeled `3P+3D` discrete-event simulator, and automated P10-T03 multi-GPU/NIXL/NCCL hardware audit (honestly **BLOCKED** on 1-GPU Windows). |
+| `scripts` & `.github/workflows` | `scripts/{demo.ps1,generate_benchmark_report.py,dependency_audit.py}`, `.github/workflows/{ci,gpu-optional}.yml` | Release automation, audit & CI | Python `3.13+` stdlib, PowerShell, GitHub Actions | Phase P11 release hardening: script-generated `benchmarks/REPORT.md` + `p11_summary_metrics.csv`, `Cargo.lock` dependency/license/`forbid(unsafe_code)` policy audit, owner-led live demo script, CPU CI (incl. parser fuzz, scheduler stress, P10 distributed, RustSec) + optional self-hosted GPU CI. |
