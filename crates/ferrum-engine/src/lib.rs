@@ -15,7 +15,10 @@ pub mod sampling;
 pub use forward_cpu::{CpuQwen2Engine, ForwardTrace};
 #[cfg(feature = "cuda")]
 pub use forward_cuda::CudaQwen2Engine;
-pub use generate::{GenerationResult, GenerationTimings, Qwen2BackendRunner, generate_tokens};
+pub use generate::{
+    GenerationResult, GenerationTimings, Qwen2BackendRunner, StreamControl, TokenEvent,
+    generate_tokens, generate_tokens_streaming,
+};
 pub use kv_cache::CpuKvCache;
 #[cfg(feature = "cuda")]
 pub use kv_cache::GpuKvCache;

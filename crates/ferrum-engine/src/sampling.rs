@@ -114,6 +114,8 @@ pub enum StopReason {
     EosToken(u32),
     /// Generation reached `SamplingParams::max_new_tokens`.
     MaxTokens,
+    /// Generation stopped early due to caller cancellation (client disconnect or timeout).
+    Cancelled,
 }
 
 /// Selects the next token ID from unnormalized `logits` using greedy argmax or

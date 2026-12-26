@@ -1,4 +1,7 @@
-//! Unified prefill + decode autoregressive generation loop for CPU and GPU engines.
+//! Unified prefill + decode autoregressive generation loop with cooperative streaming
+//! and cancellation hooks for CPU and GPU engines.
+//!
+//! Keeps all HTTP, Tokio, and network types completely out of `ferrum-engine`.
 
 use std::time::Instant;
 
@@ -12,6 +15,28 @@ use crate::kv_cache::CpuKvCache;
 #[cfg(feature = "cuda")]
 use crate::kv_cache::GpuKvCache;
 use crate::sampling::{DeterministicRng, SamplingParams, StopReason, sample_next_token};
+
+/// Cooperative control directive returned by a streaming token observer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamControl {
+    /// Continue decoding the next token.
+    Continue,
+    /// Stop decoding immediately and release KV cache resources.
+    Cancel,
+}
+
+/// Incremental per-token event delivered to a streaming consumer after each step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TokenEvent {
+    /// Zero-based generated token index (`0` = first token emitted right after prefill).
+    pub step: usize,
+    /// Newly sampled vocabulary token ID.
+    pub token_id: u32,
+    /// Whether `token_id` matches a configured EOS stop token.
+    pub is_eos: bool,
+    /// Elapsed wall-clock milliseconds since generation started.
+    pub elapsed_ms: f64,
+}
 
 /// Wall-clock latency and throughput breakdown for one generation call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -39,7 +64,7 @@ pub struct GenerationResult {
     pub prompt_tokens: Vec<u32>,
     /// Newly generated token IDs in emission order.
     pub generated_tokens: Vec<u32>,
-    /// Explicit terminal outcome (`EosToken` or `MaxTokens`).
+    /// Explicit terminal outcome (`EosToken`, `MaxTokens`, or `Cancelled`).
     pub stop_reason: StopReason,
     /// Wall-clock prefill/decode timings.
     pub timings: GenerationTimings,
@@ -100,6 +125,24 @@ pub fn generate_tokens<E: Qwen2BackendRunner>(
     params: &SamplingParams,
     max_seq_len: usize,
 ) -> Result<GenerationResult> {
+    generate_tokens_streaming(engine, prompt_tokens, params, max_seq_len, |_| {
+        StreamControl::Continue
+    })
+}
+
+/// Executes prefill + single-token KV-cached decode, delivering each generated token to
+/// `on_token` immediately and stopping cleanly whenever `on_token` returns [`StreamControl::Cancel`].
+pub fn generate_tokens_streaming<E, F>(
+    engine: &E,
+    prompt_tokens: &[u32],
+    params: &SamplingParams,
+    max_seq_len: usize,
+    mut on_token: F,
+) -> Result<GenerationResult>
+where
+    E: Qwen2BackendRunner,
+    F: FnMut(TokenEvent) -> StreamControl,
+{
     params.validate()?;
     if prompt_tokens.is_empty() {
         return Err(FerrumError::invalid_input(
@@ -135,9 +178,17 @@ pub fn generate_tokens<E: Qwen2BackendRunner>(
 
     let mut next_token = sample_next_token(&prefill_logits, params, &mut rng)?;
     let ttft_ms = t_start.elapsed().as_secs_f64() * 1_000.0;
+    let first_is_eos = params.is_eos(next_token);
     generated.push(next_token);
 
-    if params.is_eos(next_token) {
+    let first_ctrl = on_token(TokenEvent {
+        step: 0,
+        token_id: next_token,
+        is_eos: first_is_eos,
+        elapsed_ms: ttft_ms,
+    });
+
+    if first_is_eos {
         return Ok(GenerationResult {
             prompt_tokens: prompt_tokens.to_vec(),
             generated_tokens: generated,
@@ -154,7 +205,24 @@ pub fn generate_tokens<E: Qwen2BackendRunner>(
         });
     }
 
-    // Phase 2: Single-token KV-cached decode loop.
+    if first_ctrl == StreamControl::Cancel {
+        return Ok(GenerationResult {
+            prompt_tokens: prompt_tokens.to_vec(),
+            generated_tokens: generated,
+            stop_reason: StopReason::Cancelled,
+            timings: GenerationTimings {
+                prompt_tokens: prompt_tokens.len(),
+                generated_tokens: 1,
+                prefill_ms,
+                ttft_ms,
+                decode_ms: 0.0,
+                tpot_ms: 0.0,
+                decode_tokens_per_sec: 0.0,
+            },
+        });
+    }
+
+    // Phase 2: Single-token KV-cached decode loop with per-step cancellation check.
     let mut stop_reason = StopReason::MaxTokens;
     let t_decode = Instant::now();
     let mut decode_steps = 0usize;
@@ -162,11 +230,24 @@ pub fn generate_tokens<E: Qwen2BackendRunner>(
     while generated.len() < params.max_new_tokens {
         let logits = engine.decode(next_token, &mut cache)?;
         next_token = sample_next_token(&logits, params, &mut rng)?;
+        let is_eos = params.is_eos(next_token);
+        let step = generated.len();
         generated.push(next_token);
         decode_steps += 1;
 
-        if params.is_eos(next_token) {
+        let ctrl = on_token(TokenEvent {
+            step,
+            token_id: next_token,
+            is_eos,
+            elapsed_ms: t_start.elapsed().as_secs_f64() * 1_000.0,
+        });
+
+        if is_eos {
             stop_reason = StopReason::EosToken(next_token);
+            break;
+        }
+        if ctrl == StreamControl::Cancel {
+            stop_reason = StopReason::Cancelled;
             break;
         }
     }
@@ -201,4 +282,64 @@ pub fn generate_tokens<E: Qwen2BackendRunner>(
             decode_tokens_per_sec,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockRunner {
+        vocab: usize,
+        decode_calls: std::cell::Cell<usize>,
+    }
+
+    impl Qwen2BackendRunner for MockRunner {
+        type Cache = usize;
+
+        fn create_cache(&self, _max_seq_len: usize) -> Result<Self::Cache> {
+            Ok(0)
+        }
+
+        fn prefill(&self, prompt_tokens: &[u32], cache: &mut Self::Cache) -> Result<Vec<f32>> {
+            *cache = prompt_tokens.len();
+            let mut logits = vec![-1.0_f32; self.vocab];
+            logits[3] = 5.0;
+            Ok(logits)
+        }
+
+        fn decode(&self, _token_id: u32, cache: &mut Self::Cache) -> Result<Vec<f32>> {
+            *cache += 1;
+            let count = self.decode_calls.get() + 1;
+            self.decode_calls.set(count);
+            let mut logits = vec![-1.0_f32; self.vocab];
+            logits[(3 + count) % self.vocab] = 5.0;
+            Ok(logits)
+        }
+    }
+
+    #[test]
+    fn streaming_callback_cancels_decode_loop_immediately() {
+        let runner = MockRunner {
+            vocab: 16,
+            decode_calls: std::cell::Cell::new(0),
+        };
+        let params = SamplingParams::greedy(20, vec![15]);
+        let mut observed = Vec::new();
+
+        let res = generate_tokens_streaming(&runner, &[1, 2], &params, 32, |ev| {
+            observed.push(ev.token_id);
+            if ev.step >= 2 {
+                StreamControl::Cancel
+            } else {
+                StreamControl::Continue
+            }
+        })
+        .expect("streaming generation");
+
+        assert_eq!(res.stop_reason, StopReason::Cancelled);
+        assert_eq!(res.generated_tokens, vec![3, 4, 5]);
+        assert_eq!(observed, vec![3, 4, 5]);
+        // Only 2 decode steps ran (step 1 and step 2); remaining 17 tokens were skipped!
+        assert_eq!(runner.decode_calls.get(), 2);
+    }
 }
