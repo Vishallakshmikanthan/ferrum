@@ -43,3 +43,19 @@ This glossary grows with each completed phase. Every acronym and systems term in
 | Stride | — | P01 | Flat element step required to advance by `1` along a tensor axis. |
 | SwiGLU | — | P01 | Gated MLP activation computing $\text{SiLU}(\text{gate}) \odot \text{up}$. |
 | Zero-Sized Type | ZST | P01 | Rust struct with zero fields (`CpuBackend`, 0 bytes) used to attach trait implementations without memory overhead. |
+| Block-Stride Loop | — | P02 | CUDA loop (`for (col = tid; col < cols; col += blockDim.x)`) letting a fixed block process arbitrary row widths without divergent barriers. |
+| Coalesced Memory Access | — | P02 | Warp access pattern where 32 threads access 32 adjacent 4-byte floats, merging into one 128-byte memory transaction. |
+| Column-Major Layout | — | P02 | Fortran / cuBLAS matrix layout storing consecutive elements along columns rather than rows. |
+| Compute Sanitizer | — | P02 | NVIDIA GPU runtime verification suite (`memcheck` for bounds/leaks; `racecheck` for shared-memory hazards). |
+| CUDA Binary | CUBIN | P02 | Ahead-of-time native GPU machine code (SASS) for a specific `sm_XY` architecture, loaded directly without PTX JIT. |
+| Direct Memory Access | DMA | P02 | Hardware transfer engine copying pinned host RAM to/from GPU VRAM over PCIe asynchronously. |
+| Event | `CUevent` | P02 | GPU stream marker used for non-blocking completion queries (`cuEventQuery`), stream dependencies, and device timing (`cuEventElapsedTime_v2`). |
+| Event-Safe Reclamation | — | P02 | Quarantining released GPU memory blocks until their completion event signals `CUDA_SUCCESS` before recycling them into free lists. |
+| General Matrix Multiply | GEMM | P02 | Matrix multiply $C = \alpha AB + \beta C$ accelerated by `cuBLAS`. |
+| Kernel Fusion | — | P02 | Combining sequential memory-bound ops (such as `silu` + `mul`) into one kernel so intermediates stay in registers. |
+| Leading Dimension | `lda`/`ldb`/`ldc` | P02 | Stride in elements between consecutive columns (column-major BLAS) or rows (row-major C/Rust). |
+| Page-Locked (Pinned) Memory | — | P02 | Non-swappable host memory (`cuMemHostAlloc`) required for true asynchronous PCIe DMA. |
+| Primary Context | — | P02 | Shared per-device CUDA context (`cuDevicePrimaryCtxRetain`) required for seamless `cuBLAS` interoperability. |
+| Shared Memory | SMEM | P02 | Fast on-chip SRAM shared across threads inside one CUDA block. |
+| Stream | `CUstream` | P02 | Ordered FIFO queue of asynchronous GPU copies and kernel launches. |
+| Warp Shuffle | `__shfl_down_sync` | P02 | Register-to-register lane exchange inside a 32-thread warp without touching shared memory. |

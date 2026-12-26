@@ -9,6 +9,7 @@ This index tracks every phase, task lesson, architecture reference, and decision
 - [Benchmark Manifest](../../benchmarks/MANIFEST.md)
 - [ADR 0001: Workspace Layout and Dynamic CUDA Driver API Probing](../adr/0001-p00-workspace-and-dynamic-cuda-driver-probe.md)
 - [ADR 0002: Tensor Storage Ownership, Contiguous-First Layout, and Backend Trait](../adr/0002-p01-tensor-storage-and-backend-trait.md)
+- [ADR 0003: CUDA Primary Context, Native CUBIN Compilation, Dynamic cuBLAS, and Event-Safe Memory Pool](../adr/0003-p02-cuda-primary-context-cubin-and-memory-pool.md)
 
 ## Progress Table
 
@@ -16,10 +17,13 @@ This index tracks every phase, task lesson, architecture reference, and decision
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | P00 | T01 | Environment and hardware probe | [P00-T01](P00-T01-environment-and-hardware-probe.md) | verified | Passed (approved by owner) |
 | P00 | T02 | Workspace, doctor CLI, and manifest | [P00-T02](P00-T02-workspace-doctor-and-manifest.md) | verified | Passed (approved by owner) |
-| P01 | T01 | Tensor metadata and CPU buffers | [P01-T01](P01-T01-tensor-metadata-and-cpu-buffers.md) | verified | Passed (awaiting owner review) |
-| P01 | T02 | CPU reference ops and PyTorch differential tests | [P01-T02](P01-T02-cpu-reference-ops-and-pytorch-differential-tests.md) | verified | Passed (awaiting owner review) |
-| P01 | T03 | Backend trait and typed device/dtype dispatch | [P01-T03](P01-T03-backend-trait-and-typed-dispatch.md) | verified | Passed (awaiting owner review) |
-| P02 | T01–T04 | CUDA execution layer, kernels, cuBLAS, memory pool | — | planned | Not started |
+| P01 | T01 | Tensor metadata and CPU buffers | [P01-T01](P01-T01-tensor-metadata-and-cpu-buffers.md) | verified | Passed (approved by owner) |
+| P01 | T02 | CPU reference ops and PyTorch differential tests | [P01-T02](P01-T02-cpu-reference-ops-and-pytorch-differential-tests.md) | verified | Passed (approved by owner) |
+| P01 | T03 | Backend trait and typed device/dtype dispatch | [P01-T03](P01-T03-backend-trait-and-typed-dispatch.md) | verified | Passed (approved by owner) |
+| P02 | T01 | CUDA context, memory, streams, events, and vector add | [P02-T01](P02-T01-cuda-context-memory-streams-and-vector-add.md) | verified | Passed (awaiting owner review) |
+| P02 | T02 | CUDA reduction, stable softmax, and RMSNorm kernels | [P02-T02](P02-T02-cuda-reduction-softmax-and-rmsnorm.md) | verified | Passed (awaiting owner review) |
+| P02 | T03 | CUDA RoPE, fused SiLU-mul, residual add, and cuBLAS GEMM | [P02-T03](P02-T03-cuda-rope-silu-mul-residual-add-and-cublas-gemm.md) | verified | Passed (awaiting owner review) |
+| P02 | T04 | Pinned buffers, event-safe memory pool, timing, and sanitizer | [P02-T04](P02-T04-pinned-memory-pool-events-timing-and-sanitizer.md) | verified | Passed (awaiting owner review) |
 | P03 | T01–T04 | Real transformer inference (Qwen2.5-0.5B-Instruct) | — | planned | Not started |
 | P04 | T01–T03 | Usable developer product (CLI, Axum HTTP/SSE, Python SDK) | — | planned | Not started |
 | P05 | T01–T04 | Paged KV cache and prefix reuse | — | planned | Not started |
