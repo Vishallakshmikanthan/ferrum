@@ -876,3 +876,226 @@ fn p03_transformer_kernels_and_gemm_ex_match_cpu_in_f32_f16_bf16() {
         );
     }
 }
+
+#[test]
+fn p05_paged_kv_and_attention_match_contiguous_across_permutations_and_partial_blocks() {
+    let ctx = require_live_gpu_ctx();
+    let stream = ctx.create_stream().expect("create stream");
+    let kernels = CudaKernels::load(Arc::clone(&ctx)).expect("load CUBIN kernels");
+
+    // Deterministic SplitMix64 shuffle for randomized physical block permutations.
+    let mut seed: u64 = 0x5055_0503_A11E_4700;
+    let mut next_u64 = || -> u64 {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    // Test matrix: varying block sizes, partial last blocks, single-tile & multi-tile (>256)
+    // contexts, and both single-token decode (s_q=1) and suffix-prefill (s_q>1) across F32/F16/BF16!
+    let configs: &[(usize, usize, usize, usize, usize, usize)] = &[
+        // (h_q, h_kv, head_dim, block_size, total_len, s_q)
+        (4, 2, 64, 4, 1, 1),     // single token partial block
+        (4, 2, 64, 8, 13, 1),    // decode with partial last block (13 = 8 + 5)
+        (14, 2, 64, 16, 45, 5),  // Qwen2.5 GQA ratio (7:1), suffix-prefill crossing block boundary
+        (14, 2, 64, 16, 270, 1), // multi-tile (>256) decode with partial last block (270 = 16*16 + 14)
+        (4, 2, 64, 16, 273, 4),  // multi-tile (>256) suffix prefill (269 + 4 = 273)
+    ];
+
+    for (dtype, atol, rtol) in [
+        (DType::F32, 1e-5_f32, 1e-5_f32),
+        (DType::F16, 2e-3_f32, 2e-3_f32),
+        (DType::Bf16, 5e-3_f32, 5e-3_f32),
+    ] {
+        for &(h_q, h_kv, head_dim, block_size, total_len, s_q) in configs {
+            let start_pos = total_len - s_q;
+            let num_logical_blocks = total_len.div_ceil(block_size);
+            // Oversize physical pool and randomly permute physical block assignments!
+            let num_pool_blocks = num_logical_blocks + 11;
+            let mut perm: Vec<u32> = (0..num_pool_blocks as u32).collect();
+            for i in (1..perm.len()).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                perm.swap(i, j);
+            }
+            let block_table_host: Vec<u32> = perm[..num_logical_blocks].to_vec();
+
+            let q_host: Vec<f32> = (0..h_q * s_q * head_dim)
+                .map(|i| ((i as f32) * 0.037 + 0.1).sin() * 0.4)
+                .collect();
+            let k_all: Vec<f32> = (0..h_kv * total_len * head_dim)
+                .map(|i| ((i as f32) * 0.029 - 0.2).cos() * 0.4)
+                .collect();
+            let v_all: Vec<f32> = (0..h_kv * total_len * head_dim)
+                .map(|i| ((i as f32) * 0.017 + 0.3).sin() * 0.5)
+                .collect();
+
+            let d_q = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &q_host, &stream)
+                .expect("d_q");
+            let d_k_all = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &k_all, &stream)
+                .expect("d_k_all");
+            let d_v_all = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &v_all, &stream)
+                .expect("d_v_all");
+
+            // Reference: P03 contiguous KV cache + contiguous causal GQA attention (same dtype!).
+            let mut d_k_contig = GpuFloatBuffer::alloc_zeros(
+                Arc::clone(&ctx),
+                dtype,
+                h_kv * total_len * head_dim,
+                &stream,
+            )
+            .expect("d_k_contig");
+            let mut d_v_contig = GpuFloatBuffer::alloc_zeros(
+                Arc::clone(&ctx),
+                dtype,
+                h_kv * total_len * head_dim,
+                &stream,
+            )
+            .expect("d_v_contig");
+            kernels
+                .kv_cache_append(
+                    &d_k_all,
+                    &d_v_all,
+                    &mut d_k_contig,
+                    &mut d_v_contig,
+                    h_kv,
+                    total_len,
+                    head_dim,
+                    total_len,
+                    0,
+                    &stream,
+                )
+                .expect("contiguous append");
+
+            let mut d_out_contig =
+                GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, s_q * h_q * head_dim, &stream)
+                    .expect("d_out_contig");
+            kernels
+                .causal_gqa_attention(
+                    &d_q,
+                    &d_k_contig,
+                    &d_v_contig,
+                    &mut d_out_contig,
+                    h_q,
+                    h_kv,
+                    s_q,
+                    head_dim,
+                    total_len,
+                    start_pos,
+                    &stream,
+                )
+                .expect("contiguous attention");
+
+            // Paged path: pre-fill pool with NaN/garbage sentinel to prove partial trailing slots
+            // inside the last physical block are NEVER read!
+            let pool_elems = num_pool_blocks * h_kv * block_size * head_dim;
+            let poison = vec![999.0_f32; pool_elems];
+            let mut d_k_pool =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &poison, &stream)
+                    .expect("poison k_pool");
+            let mut d_v_pool =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &poison, &stream)
+                    .expect("poison v_pool");
+            let d_bt = DeviceBuffer::from_host_slice(Arc::clone(&ctx), &block_table_host, &stream)
+                .expect("d_bt");
+
+            kernels
+                .paged_kv_write(
+                    &d_k_all,
+                    &d_v_all,
+                    &mut d_k_pool,
+                    &mut d_v_pool,
+                    &d_bt,
+                    h_kv,
+                    total_len,
+                    head_dim,
+                    block_size,
+                    num_pool_blocks,
+                    0,
+                    &stream,
+                )
+                .expect("paged_kv_write");
+
+            // Exercise GPU CoW block copy on the final block (src -> spare physical block) when total_len > 1!
+            let mut active_bt_host = block_table_host.clone();
+            if total_len > 1 {
+                let spare_phys = perm[num_logical_blocks];
+                let old_last_phys = *active_bt_host.last().expect("last");
+                let valid_in_last = {
+                    let rem = total_len % block_size;
+                    if rem == 0 { block_size } else { rem }
+                };
+                kernels
+                    .paged_kv_copy_block(
+                        &mut d_k_pool,
+                        &mut d_v_pool,
+                        old_last_phys as usize,
+                        spare_phys as usize,
+                        h_kv,
+                        block_size,
+                        valid_in_last,
+                        head_dim,
+                        num_pool_blocks,
+                        &stream,
+                    )
+                    .expect("paged_kv_copy_block CoW");
+                *active_bt_host.last_mut().expect("last mut") = spare_phys;
+            }
+            let d_bt_cow =
+                DeviceBuffer::from_host_slice(Arc::clone(&ctx), &active_bt_host, &stream)
+                    .expect("d_bt_cow");
+
+            let mut d_out_paged =
+                GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, s_q * h_q * head_dim, &stream)
+                    .expect("d_out_paged");
+            kernels
+                .paged_gqa_attention(
+                    &d_q,
+                    &d_k_pool,
+                    &d_v_pool,
+                    &d_bt_cow,
+                    &mut d_out_paged,
+                    h_q,
+                    h_kv,
+                    s_q,
+                    head_dim,
+                    block_size,
+                    num_pool_blocks,
+                    start_pos,
+                    &stream,
+                )
+                .expect("paged_gqa_attention");
+
+            let exp = d_out_contig.copy_to_host_f32(&stream).expect("D2H contig");
+            let got = d_out_paged.copy_to_host_f32(&stream).expect("D2H paged");
+            assert_gpu_close(
+                &format!("p05_paged_vs_contig_{dtype}_B{block_size}_L{total_len}_Q{s_q}"),
+                &got,
+                &exp,
+                atol,
+                rtol,
+            );
+        }
+    }
+
+    // Host validation negative tests: same src/dst block and out-of-bounds block_table capacity.
+    let mut k_small =
+        GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), DType::F32, 2 * 2 * 4 * 8, &stream)
+            .expect("k_small");
+    let mut v_small =
+        GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), DType::F32, 2 * 2 * 4 * 8, &stream)
+            .expect("v_small");
+    assert!(
+        kernels
+            .paged_kv_copy_block(&mut k_small, &mut v_small, 0, 0, 2, 4, 2, 8, 2, &stream)
+            .is_err(),
+        "copy_block must reject src_block == dst_block"
+    );
+    assert!(
+        kernels
+            .paged_kv_copy_block(&mut k_small, &mut v_small, 0, 1, 2, 4, 5, 8, 2, &stream)
+            .is_err(),
+        "copy_block must reject valid_tokens > block_size"
+    );
+}
