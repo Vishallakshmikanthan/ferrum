@@ -1,0 +1,117 @@
+{
+  "target_url": "http://127.0.0.1:18081",
+  "model": "ferrum-local",
+  "stream": true,
+  "max_tokens": 32,
+  "requests_per_level": 4,
+  "levels": [
+    {
+      "concurrency": 1,
+      "total_requests": 4,
+      "succeeded": 4,
+      "failed": 0,
+      "error_rate": 0.0,
+      "wall_duration_secs": 0.9716545,
+      "ttft_p50_ms": 10.8711,
+      "ttft_p95_ms": 13.719,
+      "e2e_p50_ms": 254.0304,
+      "e2e_p95_ms": 278.16560000000004,
+      "e2e_p99_ms": 278.16560000000004,
+      "tpot_p50_ms": 7.9326,
+      "total_output_units": 128,
+      "aggregate_output_units_per_sec": 131.73406802520856,
+      "samples": [
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 13.719,
+          "e2e_ms": 278.16560000000004,
+          "tpot_ms": 8.530535483870969,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 10.8711,
+          "e2e_ms": 221.3356,
+          "tpot_ms": 6.789177419354838,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 8.2822,
+          "e2e_ms": 217.8656,
+          "tpot_ms": 6.760754838709678,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 8.1198,
+          "e2e_ms": 254.0304,
+          "tpot_ms": 7.9326,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        }
+      ]
+    },
+    {
+      "concurrency": 2,
+      "total_requests": 4,
+      "succeeded": 4,
+      "failed": 0,
+      "error_rate": 0.0,
+      "wall_duration_secs": 1.104405,
+      "ttft_p50_ms": 285.54420000000005,
+      "ttft_p95_ms": 286.7894,
+      "e2e_p50_ms": 550.7905,
+      "e2e_p95_ms": 553.5117,
+      "e2e_p99_ms": 553.5117,
+      "tpot_p50_ms": 8.591745161290325,
+      "total_output_units": 128,
+      "aggregate_output_units_per_sec": 115.89951150166831,
+      "samples": [
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 286.7894,
+          "e2e_ms": 550.7905,
+          "tpot_ms": 8.516164516129031,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 10.7373,
+          "e2e_ms": 276.2062,
+          "tpot_ms": 8.563512903225806,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 283.1347,
+          "e2e_ms": 549.4788000000001,
+          "tpot_ms": 8.591745161290325,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 285.54420000000005,
+          "e2e_ms": 553.5117,
+          "tpot_ms": 8.644112903225805,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        }
+      ]
+    }
+  ]
+}
