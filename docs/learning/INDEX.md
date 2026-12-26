@@ -16,6 +16,7 @@ This index tracks every phase, task lesson, architecture reference, and decision
 - [ADR 0006: Safe Paged KV Control Plane, Custom Paged GQA Attention Kernels, Tenant-Scoped Prefix Caching, and Deferred CPU Offload](../adr/0006-p05-paged-kv-block-allocator-attention-and-prefix-cache.md)
 - [ADR 0007: Ragged Batched Paged Attention, Continuous Scheduler, Chunked Prefill, and Multi-Tenant Fair Queueing](../adr/0007-p06-ragged-batched-paged-attention-continuous-scheduler-and-chunked-prefill.md)
 - [ADR 0008: NVTX3 Profiling, Kernel Fusion, Split-K Paged Attention, `cuBLASLt` Autotuning, and Decode CUDA Graphs](../adr/0008-p07-hardware-aware-optimization-fusion-cublaslt-and-cuda-graphs.md)
+- [ADR 0009: Weight-Only Quantization, Fused Dequant GEMM, Blackwell FP8/NVFP4 Probes, and Speculative Decoding](../adr/0009-p08-quantization-blackwell-fp8-nvfp4-and-speculative-decoding.md)
 
 ## Progress Table
 
@@ -44,11 +45,14 @@ This index tracks every phase, task lesson, architecture reference, and decision
 | P06 | T01 | Iteration-level continuous batching, sequence state machine, budgets & ragged paged kernels | [P06-T01](P06-T01-iteration-level-continuous-batching-and-budgets.md) | verified | Passed (approved by owner) |
 | P06 | T02 | Chunked prefill, fair multi-tenant queueing, starvation aging, cancellation & backpressure | [P06-T02](P06-T02-chunked-prefill-fair-queueing-cancellation-and-backpressure.md) | verified | Passed (approved by owner) |
 | P06 | T03 | Fixed-trace comparison (`Sequential` vs `StaticBatch` vs `Continuous`), SLO goodput & concurrency sweep | [P06-T03](P06-T03-fixed-trace-scheduling-comparison-and-slo-goodput.md) | verified | Passed (approved by owner) |
-| P07 | T01 | Nsight Systems/Compute profiling, NVTX3 instrumentation & Roofline analysis | [P07-T01](P07-T01-profiling-nvtx-and-roofline-analysis.md) | verified | Passed (awaiting owner review) |
-| P07 | T02 | Vertical kernel fusion, warp-coop Split-K FlashDecoding, tiled GEMM & `cuBLASLt` autotuning | [P07-T02](P07-T02-kernel-fusion-splitk-attention-tiled-gemm-and-cublaslt.md) | verified | Passed (awaiting owner review) |
-| P07 | T03 | Persistent pinned metadata, fixed-bucket `[1,2,4,8]` decode CUDA Graphs & `pool_id` guard | [P07-T03](P07-T03-persistent-metadata-and-cuda-graphs-for-decode-buckets.md) | verified | Passed (awaiting owner review) |
-| P07 | T04 | External Triton/PyTorch CUDA comparison, serving re-benchmarks & P07 gate | [P07-T04](P07-T04-external-triton-pytorch-comparison-and-p07-gate.md) | verified | Passed (awaiting owner review) |
-| P08 | T01–T04 | Quantization and speculative decoding | — | planned | Not started |
+| P07 | T01 | Nsight Systems/Compute profiling, NVTX3 instrumentation & Roofline analysis | [P07-T01](P07-T01-profiling-nvtx-and-roofline-analysis.md) | verified | Passed (owner approved) |
+| P07 | T02 | Vertical kernel fusion, warp-coop Split-K FlashDecoding, tiled GEMM & `cuBLASLt` autotuning | [P07-T02](P07-T02-kernel-fusion-splitk-attention-tiled-gemm-and-cublaslt.md) | verified | Passed (owner approved) |
+| P07 | T03 | Persistent pinned metadata, fixed-bucket `[1,2,4,8]` decode CUDA Graphs & `pool_id` guard | [P07-T03](P07-T03-persistent-metadata-and-cuda-graphs-for-decode-buckets.md) | verified | Passed (owner approved) |
+| P07 | T04 | External Triton/PyTorch CUDA comparison, serving re-benchmarks & P07 gate | [P07-T04](P07-T04-external-triton-pytorch-comparison-and-p07-gate.md) | verified | Passed (owner approved) |
+| P08 | T01 | Weight-only INT8/INT4 quantization, reference matmul & perplexity | [P08-T01](P08-T01-weight-only-int8-int4-quantization-and-perplexity.md) | verified | Passed (awaiting owner review) |
+| P08 | T02 | Fused W8A16/W4A16 CUDA kernels & Blackwell FP8/NVFP4 probes | [P08-T02](P08-T02-fused-dequant-gemm-and-blackwell-fp8-nvfp4.md) | verified | Passed (awaiting owner review) |
+| P08 | T03 | Speculative decoding, rejection sampling & KV rollback | [P08-T03](P08-T03-speculative-decoding-rejection-sampling-and-kv-rollback.md) | verified | Passed (awaiting owner review) |
+| P08 | T04 | Adaptive draft length, E2E benchmarks & P08 gate | [P08-T04](P08-T04-adaptive-drafting-and-p08-gate.md) | verified | Passed (awaiting owner review) |
 | P09 | T01–T03 | Experimental native CUDA Rust (`cuda-oxide`, `cutile-rs`) | — | planned | Not started |
 | P10 | T01–T03 | Distributed inference research (optional) | — | planned | Not started |
 | P11 | T01–T03 | Release and recruitment evidence | — | planned | Not started |
