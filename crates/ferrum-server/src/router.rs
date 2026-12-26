@@ -300,7 +300,24 @@ async fn chat_completions_handler(
         }
     };
 
-    // 4. Readiness check.
+    // 4. Optional tenant isolation scope header (`X-Ferrum-Tenant`, defaults to `"default"`).
+    let tenant_id = match extract_tenant_id(&headers) {
+        Ok(id) => id,
+        Err(msg) => {
+            state
+                .metrics
+                .requests_rejected_invalid
+                .fetch_add(1, Ordering::Relaxed);
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                msg,
+                "invalid_request_error",
+                Some("invalid_tenant_header"),
+            );
+        }
+    };
+
+    // 5. Readiness check.
     if !state.worker.is_ready() {
         state
             .metrics
@@ -331,6 +348,7 @@ async fn chat_completions_handler(
 
     let job = WorkerJob {
         request_id: request_id.clone(),
+        tenant_id,
         messages: validated.messages.clone(),
         params,
         max_seq_len: state.config.max_seq_len,
@@ -639,6 +657,22 @@ impl Stream for SseCompletionStream {
             }
         }
     }
+}
+
+fn extract_tenant_id(headers: &HeaderMap) -> std::result::Result<String, String> {
+    let Some(raw) = headers.get("x-ferrum-tenant") else {
+        return Ok("default".to_string());
+    };
+    let val = raw
+        .to_str()
+        .map_err(|_| "X-Ferrum-Tenant header must be valid ASCII".to_string())?
+        .trim();
+    if val.is_empty() || val.len() > 128 || val.bytes().any(|b| b.is_ascii_control()) {
+        return Err(
+            "X-Ferrum-Tenant header must be 1..=128 printable ASCII characters".to_string(),
+        );
+    }
+    Ok(val.to_string())
 }
 
 fn verify_bearer_auth(headers: &HeaderMap, expected_key: &str) -> bool {

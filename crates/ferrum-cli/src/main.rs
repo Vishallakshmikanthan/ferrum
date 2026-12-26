@@ -142,6 +142,14 @@ enum Commands {
         #[arg(long, default_value_t = 256)]
         max_tokens: usize,
 
+        /// Fixed tokens per physical paged KV block.
+        #[arg(long, default_value_t = 16)]
+        block_size: usize,
+
+        /// Optional total physical KV blocks in the paged pool (auto-sized if omitted).
+        #[arg(long)]
+        kv_blocks: Option<usize>,
+
         /// Default `max_tokens` when omitted in client requests.
         #[arg(long, default_value_t = 64)]
         default_max_tokens: usize,
@@ -411,6 +419,8 @@ fn main() -> ExitCode {
             model_alias,
             max_seq,
             max_tokens,
+            block_size,
+            kv_blocks,
             default_max_tokens,
             max_queue,
             timeout_secs,
@@ -425,6 +435,8 @@ fn main() -> ExitCode {
             model_id,
             model_alias,
             max_seq,
+            block_size,
+            kv_blocks,
             max_tokens,
             default_max_tokens,
             max_queue,

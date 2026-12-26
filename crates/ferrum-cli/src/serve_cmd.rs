@@ -23,6 +23,8 @@ pub struct ServeOptions {
     pub model_id: Option<String>,
     pub model_alias: String,
     pub max_seq: usize,
+    pub block_size: usize,
+    pub kv_blocks: Option<usize>,
     pub max_tokens: usize,
     pub default_max_tokens: usize,
     pub max_queue: usize,
@@ -48,6 +50,9 @@ pub async fn execute_serve(opts: ServeOptions) -> Result<()> {
             .to_string()
     });
 
+    let min_blocks = opts.max_seq.div_ceil(opts.block_size.max(1));
+    let kv_num_blocks = opts.kv_blocks.unwrap_or_else(|| (min_blocks * 4).max(128));
+
     let server_cfg = ServerConfig {
         host: opts.host,
         port: opts.port,
@@ -55,6 +60,8 @@ pub async fn execute_serve(opts: ServeOptions) -> Result<()> {
         model_aliases: vec![opts.model_alias.clone()],
         max_queue_depth: opts.max_queue,
         max_seq_len: opts.max_seq,
+        kv_block_size: opts.block_size,
+        kv_num_blocks,
         max_tokens_limit: opts.max_tokens,
         default_max_tokens: opts.default_max_tokens.min(opts.max_tokens),
         request_timeout_secs: opts.timeout_secs,
@@ -83,6 +90,8 @@ pub async fn execute_serve(opts: ServeOptions) -> Result<()> {
             model_dir: opts.model_dir,
             backend: worker_backend,
             max_queue_depth: server_cfg.max_queue_depth,
+            kv_block_size: server_cfg.kv_block_size,
+            kv_num_blocks: server_cfg.kv_num_blocks,
         },
         Arc::clone(&metrics),
     )

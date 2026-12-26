@@ -9,6 +9,7 @@
 //!   cancellation on client disconnect or request timeout.
 
 use std::fmt;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,15 +17,17 @@ use std::thread::{self, JoinHandle};
 
 use ferrum_core::{DType, FerrumError, Result};
 use ferrum_engine::{
-    CpuQwen2Engine, SamplingParams, StopReason, StreamControl, generate_tokens_streaming,
+    CpuPagedKvPool, CpuQwen2Engine, SamplingParams, StopReason, StreamControl,
+    generate_tokens_paged_streaming,
 };
+use ferrum_kv::{PagedKvManager, PrefixNamespace};
 use ferrum_model::{
     ChatMessage, FerrumTokenizer, Qwen2Config, WeightLoadDType, load_qwen2_weights,
 };
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(feature = "cuda")]
-use ferrum_engine::CudaQwen2Engine;
+use ferrum_engine::{CudaQwen2Engine, GpuPagedKvPool};
 
 use crate::metrics::ServerMetrics;
 
@@ -64,6 +67,10 @@ pub struct WorkerLaunchConfig {
     pub backend: WorkerBackendKind,
     /// Bounded request queue depth (`try_send` rejects with `503` when full).
     pub max_queue_depth: usize,
+    /// Fixed token slots per physical KV cache block (`B`, default `16`).
+    pub kv_block_size: usize,
+    /// Total physical KV blocks pre-allocated in the paged pool (`default 128`).
+    pub kv_num_blocks: usize,
 }
 
 /// Incremental stream event emitted from the worker thread to an HTTP handler.
@@ -101,6 +108,8 @@ pub enum WorkerStreamEvent {
 pub struct WorkerJob {
     /// Unique request ID (`chatcmpl-...`).
     pub request_id: String,
+    /// Tenant isolation scope for prefix caching (`"default"` if header omitted).
+    pub tenant_id: String,
     /// Validated ChatML messages (tokenized inside the worker or pre-tokenized).
     pub messages: Vec<ChatMessage>,
     /// Sampling parameters (`temperature`, `top_k`, `top_p`, `seed`, `max_new_tokens`).
@@ -129,30 +138,56 @@ pub trait WorkerExecutor {
     fn execute(&mut self, job: WorkerJob, metrics: &ServerMetrics) -> bool;
 }
 
-/// Real Qwen2 executor owned exclusively by the dedicated worker thread.
+/// Real Qwen2 paged executor owned exclusively by the dedicated worker thread.
 enum RealEngine {
-    Cpu(Box<CpuQwen2Engine>),
+    Cpu {
+        engine: Box<CpuQwen2Engine>,
+        pool: CpuPagedKvPool,
+    },
     #[cfg(feature = "cuda")]
-    Cuda(Box<CudaQwen2Engine>),
+    Cuda {
+        engine: Box<CudaQwen2Engine>,
+        pool: GpuPagedKvPool,
+    },
 }
 
 struct Qwen2WorkerExecutor {
     engine: RealEngine,
+    kv_manager: PagedKvManager,
+    base_namespace: PrefixNamespace,
     tokenizer: FerrumTokenizer,
     config: Qwen2Config,
     backend_label: String,
 }
 
 impl Qwen2WorkerExecutor {
-    fn load(cfg: &WorkerLaunchConfig) -> Result<Self> {
+    fn load(cfg: &WorkerLaunchConfig, metrics: &ServerMetrics) -> Result<Self> {
         let model_cfg = Qwen2Config::from_dir(&cfg.model_dir)?;
         let tokenizer = FerrumTokenizer::from_dir(&cfg.model_dir)?;
 
-        let (engine, backend_label) = match cfg.backend {
+        let cfg_bytes = fs::read(cfg.model_dir.join("config.json")).unwrap_or_default();
+        let tok_bytes = fs::read(cfg.model_dir.join("tokenizer.json")).unwrap_or_default();
+        let tokenizer_config_hash = PrefixNamespace::fingerprint_bytes(&[&cfg_bytes, &tok_bytes]);
+        let model_revision = cfg
+            .model_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("local-model")
+            .to_string();
+
+        let (engine, compute_dtype, backend_label) = match cfg.backend {
             WorkerBackendKind::CpuF32 => {
                 let weights = load_qwen2_weights(&cfg.model_dir, &model_cfg, WeightLoadDType::F32)?;
                 let cpu = CpuQwen2Engine::from_weights(&weights)?;
-                (RealEngine::Cpu(Box::new(cpu)), cfg.backend.label())
+                let pool = cpu.create_paged_kv_pool(cfg.kv_num_blocks, cfg.kv_block_size)?;
+                (
+                    RealEngine::Cpu {
+                        engine: Box::new(cpu),
+                        pool,
+                    },
+                    DType::F32,
+                    cfg.backend.label(),
+                )
             }
             WorkerBackendKind::Cuda {
                 device_ordinal,
@@ -163,7 +198,15 @@ impl Qwen2WorkerExecutor {
                     let weights =
                         load_qwen2_weights(&cfg.model_dir, &model_cfg, WeightLoadDType::Native)?;
                     let gpu = CudaQwen2Engine::from_weights(&weights, device_ordinal, dtype)?;
-                    (RealEngine::Cuda(Box::new(gpu)), cfg.backend.label())
+                    let pool = gpu.create_paged_kv_pool(cfg.kv_num_blocks, cfg.kv_block_size)?;
+                    (
+                        RealEngine::Cuda {
+                            engine: Box::new(gpu),
+                            pool,
+                        },
+                        dtype,
+                        cfg.backend.label(),
+                    )
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
@@ -176,8 +219,20 @@ impl Qwen2WorkerExecutor {
             }
         };
 
+        let kv_manager = PagedKvManager::new(cfg.kv_num_blocks, cfg.kv_block_size)?;
+        let base_namespace = PrefixNamespace::new(
+            model_revision,
+            "base",
+            compute_dtype,
+            tokenizer_config_hash,
+            "default",
+        )?;
+        metrics.observe_kv_state(kv_manager.allocator_stats(), kv_manager.prefix_metrics());
+
         Ok(Self {
             engine,
+            kv_manager,
+            base_namespace,
             tokenizer,
             config: model_cfg,
             backend_label,
@@ -271,26 +326,46 @@ impl WorkerExecutor for Qwen2WorkerExecutor {
             }
         };
 
-        let gen_result = match &self.engine {
-            RealEngine::Cpu(cpu) => generate_tokens_streaming(
-                cpu.as_ref(),
+        let tenant_ns = match self.base_namespace.with_tenant(&job.tenant_id) {
+            Ok(ns) => ns,
+            Err(err) => {
+                let _ = job.event_tx.blocking_send(WorkerStreamEvent::Failed {
+                    message: format!("invalid tenant namespace: {err}"),
+                });
+                return false;
+            }
+        };
+
+        let gen_result = match &mut self.engine {
+            RealEngine::Cpu { engine, pool } => generate_tokens_paged_streaming(
+                engine.as_ref(),
+                &mut self.kv_manager,
+                pool,
+                &tenant_ns,
                 &prompt_tokens,
                 &job.params,
-                job.max_seq_len,
                 &mut on_token,
             ),
             #[cfg(feature = "cuda")]
-            RealEngine::Cuda(gpu) => generate_tokens_streaming(
-                gpu.as_ref(),
+            RealEngine::Cuda { engine, pool } => generate_tokens_paged_streaming(
+                engine.as_ref(),
+                &mut self.kv_manager,
+                pool,
+                &tenant_ns,
                 &prompt_tokens,
                 &job.params,
-                job.max_seq_len,
                 &mut on_token,
             ),
         };
+        let _ = self.kv_manager.poll_reclaim();
+        metrics.observe_kv_state(
+            self.kv_manager.allocator_stats(),
+            self.kv_manager.prefix_metrics(),
+        );
 
         match gen_result {
-            Ok(res) => {
+            Ok(paged_res) => {
+                let res = paged_res.generation;
                 if cancelled || res.stop_reason == StopReason::Cancelled {
                     return true;
                 }
@@ -368,8 +443,9 @@ impl InferenceWorker {
     /// over a bounded queue (`max_queue_depth`).
     pub async fn spawn_qwen2(cfg: WorkerLaunchConfig, metrics: Arc<ServerMetrics>) -> Result<Self> {
         let queue_depth = cfg.max_queue_depth;
+        let metrics_init = Arc::clone(&metrics);
         Self::spawn_with_factory(queue_depth, metrics, move || {
-            Ok(Box::new(Qwen2WorkerExecutor::load(&cfg)?))
+            Ok(Box::new(Qwen2WorkerExecutor::load(&cfg, &metrics_init)?))
         })
         .await
     }

@@ -18,6 +18,7 @@ cuda = ["ferrum-engine/cuda"]
 axum.workspace = true
 ferrum-core.workspace = true
 ferrum-engine.workspace = true
+ferrum-kv.workspace = true
 ferrum-model.workspace = true
 futures-util.workspace = true
 serde.workspace = true

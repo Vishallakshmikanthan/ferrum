@@ -2,6 +2,8 @@
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
+use ferrum_kv::{AllocatorStats, PrefixCacheMetrics};
+
 /// Snapshot of live server metrics for structured assertions and telemetry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetricsSnapshot {
@@ -31,6 +33,26 @@ pub struct MetricsSnapshot {
     pub prompt_tokens_total: u64,
     /// Cumulative generated completion tokens emitted.
     pub completion_tokens_total: u64,
+    /// Total physical KV blocks in the paged pool.
+    pub kv_blocks_total: u64,
+    /// Physical KV blocks actively referenced by live sequences.
+    pub kv_blocks_allocated: u64,
+    /// Physical KV blocks immediately free.
+    pub kv_blocks_free: u64,
+    /// Sealed KV blocks resident in the prefix cache LRU pool (`ref_count == 0`).
+    pub kv_blocks_cached_evictable: u64,
+    /// Released KV blocks awaiting GPU completion fence reclamation.
+    pub kv_blocks_pending_reclaim: u64,
+    /// Cumulative prefix cache lookups.
+    pub prefix_cache_lookups: u64,
+    /// Cumulative full prefix blocks matched from cache.
+    pub prefix_cache_block_hits: u64,
+    /// Cumulative reusable prefix blocks that missed cache.
+    pub prefix_cache_block_misses: u64,
+    /// Cumulative prompt tokens skipped via prefix reuse.
+    pub prefix_cache_tokens_reused: u64,
+    /// Cumulative prefix blocks evicted by LRU.
+    pub prefix_cache_evictions: u64,
 }
 
 /// Thread-safe Prometheus metrics registry for `ferrum-server`.
@@ -51,6 +73,16 @@ pub struct ServerMetrics {
     pub(crate) completion_tokens_total: AtomicU64,
     pub(crate) prefill_duration_ms_sum_micros: AtomicU64,
     pub(crate) decode_duration_ms_sum_micros: AtomicU64,
+    pub(crate) kv_blocks_total: AtomicU64,
+    pub(crate) kv_blocks_allocated: AtomicU64,
+    pub(crate) kv_blocks_free: AtomicU64,
+    pub(crate) kv_blocks_cached_evictable: AtomicU64,
+    pub(crate) kv_blocks_pending_reclaim: AtomicU64,
+    pub(crate) prefix_cache_lookups: AtomicU64,
+    pub(crate) prefix_cache_block_hits: AtomicU64,
+    pub(crate) prefix_cache_block_misses: AtomicU64,
+    pub(crate) prefix_cache_tokens_reused: AtomicU64,
+    pub(crate) prefix_cache_evictions: AtomicU64,
 }
 
 impl ServerMetrics {
@@ -69,6 +101,30 @@ impl ServerMetrics {
             .fetch_add(d_us, Ordering::Relaxed);
     }
 
+    /// Publishes latest paged KV allocator and prefix cache telemetry snapshots.
+    pub fn observe_kv_state(&self, alloc: AllocatorStats, prefix: PrefixCacheMetrics) {
+        self.kv_blocks_total
+            .store(alloc.total_blocks as u64, Ordering::Relaxed);
+        self.kv_blocks_allocated
+            .store(alloc.allocated_blocks as u64, Ordering::Relaxed);
+        self.kv_blocks_free
+            .store(alloc.free_blocks as u64, Ordering::Relaxed);
+        self.kv_blocks_cached_evictable
+            .store(alloc.cached_evictable_blocks as u64, Ordering::Relaxed);
+        self.kv_blocks_pending_reclaim
+            .store(alloc.pending_reclaim_blocks as u64, Ordering::Relaxed);
+        self.prefix_cache_lookups
+            .store(prefix.lookups, Ordering::Relaxed);
+        self.prefix_cache_block_hits
+            .store(prefix.block_hits, Ordering::Relaxed);
+        self.prefix_cache_block_misses
+            .store(prefix.block_misses, Ordering::Relaxed);
+        self.prefix_cache_tokens_reused
+            .store(prefix.tokens_reused, Ordering::Relaxed);
+        self.prefix_cache_evictions
+            .store(prefix.evictions, Ordering::Relaxed);
+    }
+
     /// Captures an atomic snapshot for unit/integration assertions.
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
@@ -85,6 +141,16 @@ impl ServerMetrics {
             queued_requests: self.queued_requests.load(Ordering::Relaxed),
             prompt_tokens_total: self.prompt_tokens_total.load(Ordering::Relaxed),
             completion_tokens_total: self.completion_tokens_total.load(Ordering::Relaxed),
+            kv_blocks_total: self.kv_blocks_total.load(Ordering::Relaxed),
+            kv_blocks_allocated: self.kv_blocks_allocated.load(Ordering::Relaxed),
+            kv_blocks_free: self.kv_blocks_free.load(Ordering::Relaxed),
+            kv_blocks_cached_evictable: self.kv_blocks_cached_evictable.load(Ordering::Relaxed),
+            kv_blocks_pending_reclaim: self.kv_blocks_pending_reclaim.load(Ordering::Relaxed),
+            prefix_cache_lookups: self.prefix_cache_lookups.load(Ordering::Relaxed),
+            prefix_cache_block_hits: self.prefix_cache_block_hits.load(Ordering::Relaxed),
+            prefix_cache_block_misses: self.prefix_cache_block_misses.load(Ordering::Relaxed),
+            prefix_cache_tokens_reused: self.prefix_cache_tokens_reused.load(Ordering::Relaxed),
+            prefix_cache_evictions: self.prefix_cache_evictions.load(Ordering::Relaxed),
         }
     }
 
@@ -129,6 +195,36 @@ impl ServerMetrics {
                 "# HELP ferrum_decode_seconds_total Cumulative decode execution time in seconds.\n",
                 "# TYPE ferrum_decode_seconds_total counter\n",
                 "ferrum_decode_seconds_total {:.6}\n",
+                "# HELP ferrum_kv_blocks_total Total physical blocks in the paged KV pool.\n",
+                "# TYPE ferrum_kv_blocks_total gauge\n",
+                "ferrum_kv_blocks_total {}\n",
+                "# HELP ferrum_kv_blocks_allocated Physical KV blocks currently referenced by active requests.\n",
+                "# TYPE ferrum_kv_blocks_allocated gauge\n",
+                "ferrum_kv_blocks_allocated {}\n",
+                "# HELP ferrum_kv_blocks_free Physical KV blocks immediately free in the pool.\n",
+                "# TYPE ferrum_kv_blocks_free gauge\n",
+                "ferrum_kv_blocks_free {}\n",
+                "# HELP ferrum_kv_blocks_cached_evictable Sealed KV blocks resident in the prefix cache LRU pool.\n",
+                "# TYPE ferrum_kv_blocks_cached_evictable gauge\n",
+                "ferrum_kv_blocks_cached_evictable {}\n",
+                "# HELP ferrum_kv_blocks_pending_reclaim Released KV blocks waiting for GPU fence completion.\n",
+                "# TYPE ferrum_kv_blocks_pending_reclaim gauge\n",
+                "ferrum_kv_blocks_pending_reclaim {}\n",
+                "# HELP ferrum_prefix_cache_lookups_total Total prefix cache lookups.\n",
+                "# TYPE ferrum_prefix_cache_lookups_total counter\n",
+                "ferrum_prefix_cache_lookups_total {}\n",
+                "# HELP ferrum_prefix_cache_block_hits_total Full KV prefix blocks reused from cache.\n",
+                "# TYPE ferrum_prefix_cache_block_hits_total counter\n",
+                "ferrum_prefix_cache_block_hits_total {}\n",
+                "# HELP ferrum_prefix_cache_block_misses_total Reusable KV prefix blocks missed in cache.\n",
+                "# TYPE ferrum_prefix_cache_block_misses_total counter\n",
+                "ferrum_prefix_cache_block_misses_total {}\n",
+                "# HELP ferrum_prefix_cache_tokens_reused_total Prompt tokens skipped via prefix cache hits.\n",
+                "# TYPE ferrum_prefix_cache_tokens_reused_total counter\n",
+                "ferrum_prefix_cache_tokens_reused_total {}\n",
+                "# HELP ferrum_prefix_cache_evictions_total Cached prefix blocks evicted via LRU.\n",
+                "# TYPE ferrum_prefix_cache_evictions_total counter\n",
+                "ferrum_prefix_cache_evictions_total {}\n",
             ),
             s.requests_total,
             s.requests_succeeded,
@@ -145,6 +241,16 @@ impl ServerMetrics {
             s.completion_tokens_total,
             prefill_sec,
             decode_sec,
+            s.kv_blocks_total,
+            s.kv_blocks_allocated,
+            s.kv_blocks_free,
+            s.kv_blocks_cached_evictable,
+            s.kv_blocks_pending_reclaim,
+            s.prefix_cache_lookups,
+            s.prefix_cache_block_hits,
+            s.prefix_cache_block_misses,
+            s.prefix_cache_tokens_reused,
+            s.prefix_cache_evictions,
         )
     }
 }

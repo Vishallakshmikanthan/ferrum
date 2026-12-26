@@ -161,6 +161,8 @@ async fn real_synthetic_qwen2_endpoints_streaming_and_strict_validation() {
             model_dir: dir.clone(),
             backend: WorkerBackendKind::CpuF32,
             max_queue_depth: server_cfg.max_queue_depth,
+            kv_block_size: server_cfg.kv_block_size,
+            kv_num_blocks: server_cfg.kv_num_blocks,
         },
         Arc::clone(&metrics),
     )
@@ -507,4 +509,145 @@ async fn enforces_api_key_rate_limit_timeout_and_bounded_queue_overload() {
     assert!(metrics2.snapshot().requests_rejected_overload >= 1);
 
     srv2.stop().await;
+}
+
+#[tokio::test]
+async fn paged_prefix_cache_enforces_cross_tenant_isolation_and_exposes_metrics() {
+    let dir = unique_temp_dir("qwen2_prefix_tenants");
+    let cfg = tiny_test_qwen2_config();
+    write_synthetic_qwen2_checkpoint(&dir, &cfg, DType::F32, 8080).expect("write fixture");
+
+    // Use block_size = 4 so even short chat prompts span multiple full prefix blocks!
+    let server_cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        model_id: "tiny-qwen2-paged".to_string(),
+        model_aliases: vec!["ferrum-local".to_string()],
+        max_seq_len: 64,
+        kv_block_size: 4,
+        kv_num_blocks: 32,
+        max_tokens_limit: 8,
+        default_max_tokens: 4,
+        ..ServerConfig::default()
+    };
+
+    let metrics = Arc::new(ServerMetrics::new());
+    let worker = InferenceWorker::spawn_qwen2(
+        WorkerLaunchConfig {
+            model_dir: dir.clone(),
+            backend: WorkerBackendKind::CpuF32,
+            max_queue_depth: server_cfg.max_queue_depth,
+            kv_block_size: server_cfg.kv_block_size,
+            kv_num_blocks: server_cfg.kv_num_blocks,
+        },
+        Arc::clone(&metrics),
+    )
+    .await
+    .expect("spawn paged qwen2 worker");
+
+    let state = AppState::new(server_cfg, worker, Arc::clone(&metrics)).expect("state");
+    let srv = SpawnedServer::start(state).await;
+    let client = reqwest::Client::new();
+
+    // 1. Alice sends Request 1 -> cold miss, populates tenant "alice" prefix cache.
+    let r1 = client
+        .post(srv.url("/v1/chat/completions"))
+        .header("X-Ferrum-Tenant", "alice")
+        .json(&serde_json::json!({
+            "model": "ferrum-local",
+            "messages": [
+                {"role": "system", "content": "hello world rust cuda"},
+                {"role": "user", "content": "hello"}
+            ],
+            "max_tokens": 3,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .expect("alice r1");
+    assert_eq!(r1.status(), 200);
+    let snap1 = metrics.snapshot();
+    assert_eq!(snap1.prefix_cache_block_hits, 0);
+    assert!(snap1.kv_blocks_cached_evictable > 0);
+    assert_eq!(snap1.kv_blocks_allocated, 0);
+
+    // 2. Alice sends Request 2 sharing exact system prefix -> MUST get prefix cache HIT!
+    let r2 = client
+        .post(srv.url("/v1/chat/completions"))
+        .header("X-Ferrum-Tenant", "alice")
+        .json(&serde_json::json!({
+            "model": "ferrum-local",
+            "messages": [
+                {"role": "system", "content": "hello world rust cuda"},
+                {"role": "user", "content": "world"}
+            ],
+            "max_tokens": 3,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .expect("alice r2");
+    assert_eq!(r2.status(), 200);
+    let snap2 = metrics.snapshot();
+    assert!(
+        snap2.prefix_cache_block_hits > 0,
+        "expected same-tenant prefix hit, got {snap2:?}"
+    );
+    assert!(snap2.prefix_cache_tokens_reused >= 4);
+    assert_eq!(snap2.kv_blocks_allocated, 0);
+
+    // 3. Bob sends IDENTICAL request as Alice's Request 2 -> MUST get ZERO cross-tenant hits!
+    let hits_before_bob = snap2.prefix_cache_block_hits;
+    let r3 = client
+        .post(srv.url("/v1/chat/completions"))
+        .header("X-Ferrum-Tenant", "bob")
+        .json(&serde_json::json!({
+            "model": "ferrum-local",
+            "messages": [
+                {"role": "system", "content": "hello world rust cuda"},
+                {"role": "user", "content": "world"}
+            ],
+            "max_tokens": 3,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .expect("bob r3");
+    assert_eq!(r3.status(), 200);
+    let snap3 = metrics.snapshot();
+    assert_eq!(
+        snap3.prefix_cache_block_hits, hits_before_bob,
+        "cross-tenant prefix reuse MUST NEVER occur!"
+    );
+    assert_eq!(snap3.kv_blocks_allocated, 0);
+
+    // 4. Verify Prometheus /metrics exports KV block pool & prefix cache telemetry!
+    let prom = client
+        .get(srv.url("/metrics"))
+        .send()
+        .await
+        .expect("metrics")
+        .text()
+        .await
+        .expect("prom text");
+    assert!(prom.contains("ferrum_kv_blocks_total 32"));
+    assert!(prom.contains("ferrum_kv_blocks_allocated 0"));
+    assert!(prom.contains("ferrum_prefix_cache_block_hits_total"));
+    assert!(prom.contains("ferrum_prefix_cache_tokens_reused_total"));
+
+    // 5. Invalid blank tenant header -> HTTP 400
+    let bad_tenant = client
+        .post(srv.url("/v1/chat/completions"))
+        .header("X-Ferrum-Tenant", "   ")
+        .json(&serde_json::json!({
+            "model": "ferrum-local",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .expect("bad tenant");
+    assert_eq!(bad_tenant.status(), 400);
+
+    srv.stop().await;
+    let _ = fs::remove_dir_all(&dir);
 }
