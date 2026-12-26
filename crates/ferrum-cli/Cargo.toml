@@ -1,6 +1,6 @@
 [package]
 name = "ferrum-cli"
-description = "Command-line interface and environment doctor for FERRUM."
+description = "Command-line interface (`doctor`, `model`, `run`, `serve`, `bench`) for FERRUM."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,11 +16,20 @@ workspace = true
 
 [features]
 default = []
-cuda = ["ferrum-cuda/cuda"]
+cuda = ["ferrum-cuda/cuda", "ferrum-engine/cuda", "ferrum-server/cuda"]
 
 [dependencies]
 clap.workspace = true
 ferrum-core.workspace = true
 ferrum-cuda.workspace = true
+ferrum-engine.workspace = true
+ferrum-model.workspace = true
+ferrum-server.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sysinfo.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
