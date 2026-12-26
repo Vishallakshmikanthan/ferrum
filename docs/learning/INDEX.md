@@ -13,6 +13,7 @@ This index tracks every phase, task lesson, architecture reference, and decision
 - [ADR 0003: CUDA Primary Context, Native CUBIN Compilation, Dynamic cuBLAS, and Event-Safe Memory Pool](../adr/0003-p02-cuda-primary-context-cubin-and-memory-pool.md)
 - [ADR 0004: Qwen2 Safetensors Loading, Tiled Online-Softmax GQA Attention, and Mixed-Precision GPU Execution](../adr/0004-p03-qwen2-safetensors-tiled-online-softmax-and-mixed-precision.md)
 - [ADR 0005: Dedicated Inference Worker Thread, Bounded Backpressure Channels, Fail-Closed Security, and Documented OpenAI Subset](../adr/0005-p04-dedicated-worker-bounded-channels-and-openai-subset.md)
+- [ADR 0006: Safe Paged KV Control Plane, Custom Paged GQA Attention Kernels, Tenant-Scoped Prefix Caching, and Deferred CPU Offload](../adr/0006-p05-paged-kv-block-allocator-attention-and-prefix-cache.md)
 
 ## Progress Table
 
@@ -31,10 +32,13 @@ This index tracks every phase, task lesson, architecture reference, and decision
 | P03 | T02 | Qwen2 forward pass (CPU FP32 & GPU FP32/FP16/BF16) | [P03-T02](P03-T02-qwen2-forward-pass-cpu-fp32-and-gpu-fp16-bf16.md) | verified | Passed (approved by owner) |
 | P03 | T03 | Prefill, single-token decode, contiguous KV cache, and sampling | [P03-T03](P03-T03-prefill-decode-contiguous-kv-cache-and-sampling.md) | verified | Passed (approved by owner) |
 | P03 | T04 | HuggingFace Transformers differential verification & P03 gate | [P03-T04](P03-T04-transformers-differential-verification-and-p03-gate.md) | verified | Passed (approved by owner) |
-| P04 | T01 | Developer CLI (`doctor`, `model`, `run`, `serve`, `bench`) & offline models | [P04-T01](P04-T01-developer-cli-and-offline-model-management.md) | verified | Passed (awaiting owner review) |
-| P04 | T02 | Axum HTTP/SSE server & documented OpenAI-compatible subset API | [P04-T02](P04-T02-axum-http-sse-openai-subset-api.md) | verified | Passed (awaiting owner review) |
-| P04 | T03 | Bounded channels, timeouts, disconnect cancellation, auth, rate limits & clients | [P04-T03](P04-T03-backpressure-cancellation-auth-rate-limits-and-clients.md) | verified | Passed (awaiting owner review) |
-| P05 | T01–T04 | Paged KV cache and prefix reuse | — | planned | Not started |
+| P04 | T01 | Developer CLI (`doctor`, `model`, `run`, `serve`, `bench`) & offline models | [P04-T01](P04-T01-developer-cli-and-offline-model-management.md) | verified | Passed (approved by owner) |
+| P04 | T02 | Axum HTTP/SSE server & documented OpenAI-compatible subset API | [P04-T02](P04-T02-axum-http-sse-openai-subset-api.md) | verified | Passed (approved by owner) |
+| P04 | T03 | Bounded channels, timeouts, disconnect cancellation, auth, rate limits & clients | [P04-T03](P04-T03-backpressure-cancellation-auth-rate-limits-and-clients.md) | verified | Passed (approved by owner) |
+| P05 | T01 | KV cache memory derivation and fragmentation modeling | [P05-T01](P05-T01-kv-memory-math-and-fragmentation.md) | verified | Passed (awaiting owner review) |
+| P05 | T02 | Block allocator, block tables, generation IDs, refcounts, CoW & event reclaim | [P05-T02](P05-T02-block-allocator-tables-cow-and-event-reclaim.md) | verified | Passed (awaiting owner review) |
+| P05 | T03 | Custom CUDA paged attention kernel and paged KV engine integration | [P05-T03](P05-T03-paged-attention-kernel-and-engine-integration.md) | verified | Passed (awaiting owner review) |
+| P05 | T04 | Tenant-scoped prefix cache, LRU eviction, metrics & offload cost analysis | [P05-T04](P05-T04-tenant-prefix-cache-lru-eviction-and-metrics.md) | verified | Passed (awaiting owner review) |
 | P06 | T01–T03 | Continuous batching and scheduling | — | planned | Not started |
 | P07 | T01–T04 | Hardware-aware optimization (Nsight, fusion, CUDA Graphs) | — | planned | Not started |
 | P08 | T01–T04 | Quantization and speculative decoding | — | planned | Not started |

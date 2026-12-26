@@ -6,8 +6,9 @@ FERRUM exposes a **strict, documented subset** of the OpenAI Chat Completions AP
 - **Loopback default**: `ferrum serve` binds `127.0.0.1:8080` by default (local-only, no LAN/WAN exposure).
 - **Fail-closed remote access**: Binding any non-loopback address (for example, `0.0.0.0`) is refused at startup unless **both** `--api-key <SECRET>` and `--rate-limit-rpm <N>` are explicitly configured.
 - **No prompt logging by default**: Logs record request IDs, model names, message counts, token counts, and latencies — never raw user prompts.
+- **Tenant-scoped prefix caching (P05)**: `ferrum serve` executes over a pre-allocated paged KV block pool (`--block-size`, default `16`; `--kv-blocks`, auto-sized or explicit) with Automatic Prefix Caching keyed by `(model_revision, adapter_id, dtype, tokenizer_config_hash, block_size, exact_token_prefix, tenant_id)`. Pass `X-Ferrum-Tenant: <tenant-id>` to isolate tenants; cached KV blocks from tenant `A` can never be matched or revived by tenant `B`.
 - **Bounded backpressure**: Incoming requests enter a bounded worker queue (`--max-queue`, default `16`); full queues return HTTP `503 Service Unavailable`. Per-request SSE channels are bounded (`32`).
-- **Cancellation & timeouts**: Client disconnects drop the SSE stream and immediately cancel GPU decode on the next token via cooperative `AtomicBool` cancellation, releasing KV cache memory and resetting `ferrum_active_requests` to `0`. Hard deadlines (`--timeout-secs`, default `60`) cancel work and return HTTP `504 Gateway Timeout` on non-stream requests.
+- **Cancellation & timeouts**: Client disconnects drop the SSE stream and immediately cancel GPU decode on the next token via cooperative `AtomicBool` cancellation, releasing paged KV cache blocks via hardware completion fences and resetting `ferrum_active_requests` to `0`. Hard deadlines (`--timeout-secs`, default `60`) cancel work and return HTTP `504 Gateway Timeout` on non-stream requests.
 
 ## Endpoints
 
@@ -16,8 +17,8 @@ FERRUM exposes a **strict, documented subset** of the OpenAI Chat Completions AP
 | `GET /health` | No | Process liveness probe (`200 OK`, `{"status":"ok","version":"0.1.0"}`). |
 | `GET /ready` | No | Worker readiness probe (`200 OK` when model is loaded and worker ready; `503` otherwise). |
 | `GET /v1/models` | No | Lists primary served model ID and configured aliases (default includes `"ferrum-local"`). |
-| `GET /metrics` | No | Prometheus text exposition metrics (`ferrum_requests_total`, outcomes, active/queued gauges, token counts, prefill/decode seconds). |
-| `POST /v1/chat/completions` | Optional Bearer | Non-streaming JSON (`stream: false`) or SSE (`stream: true`, `text/event-stream` ending with `finish_reason` + `data: [DONE]`). |
+| `GET /metrics` | No | Prometheus text exposition metrics (`ferrum_requests_total`, outcomes, active/queued gauges, token counts, prefill/decode seconds, paged KV block pool gauges, and prefix cache hit/miss/eviction counters). |
+| `POST /v1/chat/completions` | Optional Bearer | Non-streaming JSON (`stream: false`) or SSE (`stream: true`, `text/event-stream` ending with `finish_reason` + `data: [DONE]`). Supports optional `X-Ferrum-Tenant` header (`1..=128` printable ASCII, default `"default"`) for strict cross-tenant prefix cache isolation. |
 
 ## `POST /v1/chat/completions` Compatibility Matrix
 
@@ -33,6 +34,7 @@ FERRUM exposes a **strict, documented subset** of the OpenAI Chat Completions AP
 | `stream` | **Supported** | `false` (default) or `true` (SSE `chat.completion.chunk` + `finish_reason` + `[DONE]`). |
 | `n` | **Subset (`1` only)** | `n=1` accepted; `n != 1` rejected with `400 Bad Request`. |
 | `user` | **Accepted metadata** | Optional string; never logged with prompt content. |
+| `X-Ferrum-Tenant` (HTTP header) | **Supported (extension)** | Optional `1..=128` printable ASCII tenant identifier (defaults to `"default"`). Blank or control-character headers return `400 Bad Request`. |
 | `tools`, `tool_choice`, `functions`, `function_call`, `response_format`, `logprobs`, `top_logprobs`, `logit_bias`, `stop`, `stream_options`, non-zero `presence_penalty` / `frequency_penalty`, unknown fields | **Rejected (`400`)** | Explicitly rejected with a clear `invalid_request_error` message explaining the unsupported parameter. |
 
 ## `curl` Examples
@@ -64,7 +66,26 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
     "temperature": 0.0,
     "stream": true
   }'
+
+# 4. Tenant-scoped prefix caching (Alice reuses Alice's system prompt; Bob is isolated)
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "X-Ferrum-Tenant: alice" \
+  -d '{
+    "model": "ferrum-local",
+    "messages": [
+      {"role": "system", "content": "You are a concise GPU systems assistant."},
+      {"role": "user", "content": "What is a CUDA warp?"}
+    ],
+    "max_tokens": 32,
+    "temperature": 0.0
+  }'
 ```
+
+## Prometheus Metrics (`GET /metrics`)
+In addition to P04 request, queue, token, and timing metrics, Phase P05 exports live paged KV pool and prefix cache telemetry:
+- **KV pool gauges**: `ferrum_kv_blocks_total`, `ferrum_kv_blocks_allocated`, `ferrum_kv_blocks_free`, `ferrum_kv_blocks_cached_evictable`, `ferrum_kv_blocks_pending_reclaim`
+- **Prefix cache counters**: `ferrum_prefix_cache_lookups_total`, `ferrum_prefix_cache_block_hits_total`, `ferrum_prefix_cache_block_misses_total`, `ferrum_prefix_cache_tokens_reused_total`, `ferrum_prefix_cache_evictions_total`
 
 ## Python `openai` SDK Example
 
@@ -78,6 +99,7 @@ response = client.chat.completions.create(
     max_tokens=64,
     temperature=0.0,
     stream=True,
+    extra_headers={"X-Ferrum-Tenant": "alice"},
 )
 for chunk in response:
     print(chunk.choices[0].delta.content or "", end="", flush=True)

@@ -2,7 +2,7 @@
 
 A research-grade local LLM inference runtime built from first principles in **Rust** (host control plane, safety, scheduling, serving) and **CUDA C++** (custom GPU kernels), with **Python** used strictly as a differential test oracle and optional client.
 
-> **Current Maturity**: Phases **P00 (Environment)**, **P01 (Tensor & CPU Reference)**, **P02 (CUDA Execution Layer)**, **P03 (Real Transformer Inference)**, and **P04 (Usable Developer Product)** are implemented and verified on RTX 5070 (`sm_120`), awaiting P04 gate review. FERRUM runs offline local `Qwen/Qwen2.5-0.5B-Instruct` via `ferrum model`/`run`/`serve`/`bench` and serves live OpenAI-compatible HTTP/SSE requests verified with the official Python `openai 3.76.1` SDK at up to **`138.5 tok/s`** CLI / **`131.7 out/s`** SSE (`TTFT p50 = 10.9 ms` @ C=1).
+> **Current Maturity**: Phases **P00 (Environment)**, **P01 (Tensor & CPU Reference)**, **P02 (CUDA Execution Layer)**, **P03 (Real Transformer Inference)**, **P04 (Usable Developer Product)**, and **P05 (Paged KV Cache & Prefix Reuse)** are implemented and verified on RTX 5070 (`sm_120`), awaiting P05 gate review. FERRUM serves offline local `Qwen/Qwen2.5-0.5B-Instruct` over a paged KV block pool with tenant-scoped Automatic Prefix Caching (`X-Ferrum-Tenant`), achieving **`92.9%–98.1%` KV VRAM utilization** (`5.2x–16.0x` VRAM reduction vs contiguous caches), **`1.42x` prefill / `1.41x` TTFT speedup** on `86%` shared prefixes with `100%` greedy parity, **`0` cross-tenant hits**, and **`0` `compute-sanitizer` memcheck/racecheck findings**.
 
 ## Feature Matrix (Honest Status)
 
@@ -20,49 +20,48 @@ A research-grade local LLM inference runtime built from first principles in **Ru
 | **P04** | Unified developer CLI (`doctor`, `model fetch`/`inspect`, `run`, `serve`, `bench`) & offline model management (`ferrum-cli`) | **Implemented & Verified** | `#![forbid(unsafe_code)]`; pinned 40-char SHA + `sha2` atomic downloads, offline inspection & streaming generation (`138.5 tok/s` BF16), async SSE concurrency sweep benchmark. |
 | **P04** | Loopback-default Axum HTTP/SSE server (`ferrum-server`), documented OpenAI subset, cancellation/backpressure, auth, rate-limits, Python `openai` SDK client | **Implemented & Verified** | `#![forbid(unsafe_code)]`; dedicated OS worker thread, `/health`, `/ready`, `/v1/models`, `/metrics`, `/v1/chat/completions` (`finish_reason` + `[DONE]`), bounded `503` queue, `504` timeouts, RAII cancel-on-drop, `401` auth, `429` token-bucket, fail-closed non-loopback guard, verified live with Python `openai 3.76.1`. |
 | **P04** | Docker GPU container build | **BLOCKED (Omitted)** | Local Docker daemon offline (`npipe:////./pipe/dockerDesktopLinuxEngine` unavailable); omitted until GPU container runtime is verified. |
-| P05–P07 | Paged KV cache, prefix reuse, continuous batching, Nsight optimization | Planned | Next milestone after P04 gate review. |
+| **P05** | Paged KV memory/fragmentation model, generational `BlockAllocator`, `BlockTable`, refcounts, CoW, event-safe reclaim (`ferrum-kv`) | **Implemented & Verified** | `#![forbid(unsafe_code)]`; `12 KiB/tok` Qwen2.5-0.5B BF16 (`92.9%–98.1%` util; `8.1x–16.2x` concurrency capacity in `512 MiB`), ABA-safe `BlockHandle`, deferred-CoW fence release, 4,000 randomized property-test steps with `0` leaks. |
+| **P05** | Custom CUDA paged KV write, CoW block copy & tiled online-softmax paged GQA attention kernels (`paged_attention.cu`) + `GpuPagedKvPool` | **Implemented & Verified** | Native `sm_120` CUBIN (`F32`/`F16`/`Bf16`); `max_abs_diff = 0.0` vs contiguous BF16 across `T = 64..2048` permuted blocks & partial tails; **0 `compute-sanitizer` memcheck/racecheck findings**; decode latency overhead documented for P07. |
+| **P05** | Tenant-scoped Automatic Prefix Caching (`PagedKvManager`, `X-Ferrum-Tenant`), exact collision check, LRU eviction, Prometheus KV/prefix metrics, CPU offload transfer benchmark | **Implemented & Verified** | Exact `(rev, adapter, dtype, tok_cfg_hash, tenant_id, tokens)` keys, `0` cross-tenant reuse, `1.42x` prefill / `1.41x` TTFT speedup on real `Qwen2.5-0.5B-Instruct` (`86%` shared prefix), `26.5 GB/s` pinned PCIe DMA measured vs GPU recompute (CPU offload deferred in ADR 0006). |
+| P06–P07 | Continuous batching, chunked prefill, Nsight optimization, split-K FlashDecoding, CUDA Graphs | Planned | Next milestone after P05 gate review. |
 | P08–P10 | Quantization (INT8/INT4), speculative decoding, experimental CUDA Rust, distributed research | Planned | Research extensions. |
 | P11 | Release hardening, benchmark report, threat model, interview guide | Planned | Mandatory before public release. |
 
-## Quick Start (Available Commands in P00–P04)
+## Quick Start (Available Commands in P00–P05)
 
 ```powershell
-# 1. Run all CPU checks (format, lint, unit + synthetic Qwen2 + HTTP/SSE + CLI + PyTorch fixture tests)
+# 1. Run all CPU checks (format, lint, unit + property + synthetic Qwen2 + HTTP/SSE + CLI + PyTorch fixture tests)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 
-# 2. Run live RTX 5070 CUDA kernel, cuBLAS GemmEx, GPU Qwen2, server, and CLI tests
+# 2. Run live RTX 5070 CUDA kernel, paged attention, cuBLAS GemmEx, GPU Qwen2, server, and CLI tests
 cargo clippy --workspace --all-targets --features ferrum-cli/cuda -- -D warnings
 cargo test --workspace --features ferrum-cli/cuda --locked
 
-# 3. Build release CLI with CUDA and inspect / run a local offline model
+# 3. Run the P05 RTX 5070 Paged KV, Prefix Cache, Attention Microbenchmark, and PCIe Offload Cost Suite
+cargo run --release --locked -p ferrum-engine --features cuda --example p05_bench -- --model models/qwen2.5-0.5b-instruct --warmup 10 --iters 30 --output benchmarks/results/p05_paged_kv_bench.json
+
+# 4. Serve OpenAI-compatible HTTP/SSE locally on 127.0.0.1:8080 with Paged KV + X-Ferrum-Tenant prefix caching
 cargo build --release --locked -p ferrum-cli --features cuda
-.\target\release\ferrum.exe model inspect models/qwen2.5-0.5b-instruct
-.\target\release\ferrum.exe run --model models/qwen2.5-0.5b-instruct --backend cuda --dtype bf16 --prompt "Explain what a CUDA warp is in one sentence." --max-tokens 48 --temperature 0.0 --stream
+.\target\release\ferrum.exe serve --model models/qwen2.5-0.5b-instruct --backend cuda --dtype bf16 --block-size 16 --kv-blocks 256 --port 8080
 
-# 4. Serve OpenAI-compatible HTTP/SSE locally on 127.0.0.1:8080 (loopback by default)
-.\target\release\ferrum.exe serve --model models/qwen2.5-0.5b-instruct --backend cuda --dtype bf16 --port 8080
-
-# 5. In a second terminal: run official Python OpenAI SDK client or HTTP/SSE concurrency benchmark
-& "C:\Users\Lenovo\AppData\Local\Programs\Python\Python313\python.exe" python/client/ferrum_client.py --url http://127.0.0.1:8080 --smoke-test
-.\target\release\ferrum.exe bench --url http://127.0.0.1:8080 --model ferrum-local --concurrency 1,2 --requests-per-level 4 --max-tokens 32 --output benchmarks/results/p04_bench_sanity.json
-
-# 6. Or run the one-command Windows end-to-end smoke test
+# 5. Or run the one-command Windows end-to-end smoke test (curl + official Python openai SDK + ferrum bench)
 powershell -ExecutionPolicy Bypass -File scripts/smoke_test.ps1 -Backend cuda -Dtype bf16
 ```
 
 ## Documentation and Learning Path
 - [docs/STATUS.md](docs/STATUS.md) — Current milestone status, gate checklists, and known warnings.
-- [docs/API.md](docs/API.md) — Documented OpenAI-compatible HTTP/SSE subset, security defaults, `curl` & Python `openai` SDK examples.
+- [docs/API.md](docs/API.md) — Documented OpenAI-compatible HTTP/SSE subset, `X-Ferrum-Tenant`, security defaults, `curl` & Python `openai` SDK examples.
 - [docs/learning/INDEX.md](docs/learning/INDEX.md) — Lesson index and cumulative progress table.
 - P00: [P00-T01](docs/learning/P00-T01-environment-and-hardware-probe.md), [P00-T02](docs/learning/P00-T02-workspace-doctor-and-manifest.md)
 - P01: [P01-T01](docs/learning/P01-T01-tensor-metadata-and-cpu-buffers.md), [P01-T02](docs/learning/P01-T02-cpu-reference-ops-and-pytorch-differential-tests.md), [P01-T03](docs/learning/P01-T03-backend-trait-and-typed-dispatch.md)
 - P02: [P02-T01](docs/learning/P02-T01-cuda-context-memory-streams-and-vector-add.md), [P02-T02](docs/learning/P02-T02-cuda-reduction-softmax-and-rmsnorm.md), [P02-T03](docs/learning/P02-T03-cuda-rope-silu-mul-residual-add-and-cublas-gemm.md), [P02-T04](docs/learning/P02-T04-pinned-memory-pool-events-timing-and-sanitizer.md)
 - P03: [P03-T01](docs/learning/P03-T01-safetensors-weights-tokenizer-and-qwen2-schema.md), [P03-T02](docs/learning/P03-T02-qwen2-forward-pass-cpu-fp32-and-gpu-fp16-bf16.md), [P03-T03](docs/learning/P03-T03-prefill-decode-contiguous-kv-cache-and-sampling.md), [P03-T04](docs/learning/P03-T04-transformers-differential-verification-and-p03-gate.md)
 - P04: [P04-T01](docs/learning/P04-T01-developer-cli-and-offline-model-management.md), [P04-T02](docs/learning/P04-T02-axum-http-sse-openai-subset-api.md), [P04-T03](docs/learning/P04-T03-backpressure-cancellation-auth-rate-limits-and-clients.md)
+- P05: [P05-T01](docs/learning/P05-T01-kv-memory-math-and-fragmentation.md), [P05-T02](docs/learning/P05-T02-block-allocator-tables-cow-and-event-reclaim.md), [P05-T03](docs/learning/P05-T03-paged-attention-kernel-and-engine-integration.md), [P05-T04](docs/learning/P05-T04-tenant-prefix-cache-lru-eviction-and-metrics.md)
 - [GLOSSARY.md](docs/learning/GLOSSARY.md), [ARCHITECTURE.md](docs/learning/ARCHITECTURE.md), [benchmarks/MANIFEST.md](benchmarks/MANIFEST.md)
-- ADRs: [0001](docs/adr/0001-p00-workspace-and-dynamic-cuda-driver-probe.md), [0002](docs/adr/0002-p01-tensor-storage-and-backend-trait.md), [0003](docs/adr/0003-p02-cuda-primary-context-cubin-and-memory-pool.md), [0004](docs/adr/0004-p03-qwen2-safetensors-tiled-online-softmax-and-mixed-precision.md), [0005](docs/adr/0005-p04-dedicated-worker-bounded-channels-and-openai-subset.md)
+- ADRs: [0001](docs/adr/0001-p00-workspace-and-dynamic-cuda-driver-probe.md), [0002](docs/adr/0002-p01-tensor-storage-and-backend-trait.md), [0003](docs/adr/0003-p02-cuda-primary-context-cubin-and-memory-pool.md), [0004](docs/adr/0004-p03-qwen2-safetensors-tiled-online-softmax-and-mixed-precision.md), [0005](docs/adr/0005-p04-dedicated-worker-bounded-channels-and-openai-subset.md), [0006](docs/adr/0006-p05-paged-kv-block-allocator-attention-and-prefix-cache.md)
 
 ## License
 Dual-licensed under MIT or Apache-2.0 (see workspace `Cargo.toml`).

@@ -94,3 +94,17 @@ This glossary grows with each completed phase. Every acronym and systems term in
 | Server-Sent Events | SSE | P04 | Unidirectional HTTP streaming protocol (`text/event-stream`) delivering incremental `data: <json>\n\n` chunks ending with `data: [DONE]\n\n`. |
 | Token-Bucket Rate Limiter | — | P04 | Admission control algorithm refilling permits at `rpm / 60` tokens/sec up to burst capacity and returning HTTP `429` + `Retry-After` when empty. |
 | Tokio Async Runtime | — | P04 | Cooperative multi-threaded Rust async executor handling concurrent HTTP/SSE connections without spawning one OS thread per socket. |
+| ABA Problem | ABA | P05 | Bug where a physical slot (`BlockId`) is freed and reallocated to a new owner, fooling a stale handle unless guarded by a monotonic `BlockGeneration`. |
+| Automatic Prefix Caching | APC | P05 | Transparently indexing sealed full KV blocks by exact `(PrefixNamespace, block_size, token_prefix)` so matching future prompts skip prefill compute. |
+| Block Generation ID | — | P05 | Monotonic `u64` counter incremented on every new physical block allocation so stale `BlockHandle`s fail in $O(1)$. |
+| Block Table | — | P05 | Per-sequence mapping (`BlockTable`) from logical block indices to physical `BlockHandle`s plus exact logical `num_tokens`. |
+| Completion Fence | — | P05 | Hardware-independent trait (`CompletionFence`) abstracting async completion (`CudaEventFence` on CUDA; `ImmediateFence` / `ManualFence` on CPU/tests). |
+| Copy-on-Write | CoW | P05 | Deferring physical KV block duplication until a sequence mutates a shared (`ref_count > 1`) or `sealed` partial tail block (`ferrum_paged_kv_copy_block_*`). |
+| External Fragmentation | — | P05 | Wasted free VRAM split into non-contiguous holes between allocations so a new contiguous allocation fails despite enough total free bytes; `0%` in paged pools. |
+| Hash Collision Verification | — | P05 | Storing explicit collision chains (`HashMap<u64, Vec<CachedEntry>>`) and verifying exact byte-for-byte namespace + token equality on every lookup. |
+| Internal Fragmentation | — | P05 | Wasted VRAM inside a request's own allocation (unused `max_seq_len` tail in contiguous caches; strictly `<= B - 1` tokens in paged caches). |
+| Least Recently Used Eviction | LRU | P05 | Evicting the oldest unreferenced (`ref_count == 0`, `CachedEvictable`) cached block first after verifying its completion fence. |
+| Paged Attention | — | P05 | Causal GQA kernel gathering Keys and Values from non-contiguous physical blocks via `block_table[k_pos / B]` and `k_pos % B` (`ferrum_paged_gqa_attention_*`). |
+| Prefix Namespace | — | P05 | Strict isolation tuple `(model_revision, adapter_id, dtype, tokenizer_config_hash, tenant_id)` scoping all prefix cache lookups and insertions. |
+| Sealed Block | — | P05 | Full physical KV block (`B` tokens) marked immutable so multiple sequences or the prefix cache can share it safely without in-place mutation. |
+| Suffix Prefill | — | P05 | Running prefill strictly over uncached trailing prompt tokens starting at `start_pos = matched_prefix_tokens > 0` while attending to cached prefix blocks. |
