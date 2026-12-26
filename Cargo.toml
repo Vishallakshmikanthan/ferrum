@@ -6,6 +6,7 @@ members = [
     "crates/ferrum-cuda",
     "crates/ferrum-model",
     "crates/ferrum-engine",
+    "crates/ferrum-server",
     "crates/ferrum-cli",
 ]
 
@@ -17,20 +18,29 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Vishallakshmikanthan/ferrum"
 
 [workspace.dependencies]
+axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive"] }
+futures-util = "0.3.34"
 half = "2.7.1"
 libloading = "0.9.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "json", "stream"] }
 safetensors = "0.8.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 thiserror = "2.0.24"
 tokenizers = { version = "1.0.1", default-features = false, features = ["bpe", "convert", "normalizers", "serialize", "unicode-scripts", "regex", "wordlevel"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 ferrum-core = { path = "crates/ferrum-core" }
 ferrum-tensor = { path = "crates/ferrum-tensor" }
 ferrum-cuda = { path = "crates/ferrum-cuda" }
 ferrum-model = { path = "crates/ferrum-model" }
+ferrum-engine = { path = "crates/ferrum-engine" }
+ferrum-server = { path = "crates/ferrum-server" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

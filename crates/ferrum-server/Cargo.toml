@@ -1,0 +1,29 @@
+[package]
+name = "ferrum-server"
+description = "Loopback-default Axum HTTP/SSE OpenAI-compatible subset server, dedicated inference worker, backpressure, cancellation, auth, rate limiting, and Prometheus metrics for FERRUM."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+cuda = ["ferrum-engine/cuda"]
+
+[dependencies]
+axum.workspace = true
+ferrum-core.workspace = true
+ferrum-engine.workspace = true
+ferrum-model.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
