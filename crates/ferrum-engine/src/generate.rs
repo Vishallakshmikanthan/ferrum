@@ -426,10 +426,18 @@ where
         // Phase 1: Suffix prefill over unmatched prompt tokens (`>= 1` token guaranteed).
         let suffix = &prompt_tokens[prefix_matched_tokens..];
         let t_start = Instant::now();
-        let prefill_plan = manager.prepare_append(&mut table, suffix.len(), true)?;
+        let (prefill_plan, prefill_retired_cow) =
+            manager.prepare_append_deferred_cow(&mut table, suffix.len(), true)?;
         peak_blocks_used = peak_blocks_used.max(table.num_blocks());
         if let Some(cow) = prefill_plan.cow_copy {
-            engine.apply_cow_copy(pool, cow)?;
+            let cow_res = engine.apply_cow_copy(pool, cow);
+            if let Some(old_src) = prefill_retired_cow {
+                let cow_fence = engine.record_completion_fence(pool).ok().flatten();
+                manager.release_handle(old_src, cow_fence)?;
+            }
+            cow_res?;
+        } else if let Some(old_src) = prefill_retired_cow {
+            manager.release_handle(old_src, None)?;
         }
         let prefill_logits = engine.forward_paged(suffix, prefill_plan.start_pos, &table, pool)?;
         let prefill_ms = t_start.elapsed().as_secs_f64() * 1_000.0;
@@ -482,10 +490,18 @@ where
         let mut decode_steps = 0usize;
 
         while generated.len() < params.max_new_tokens {
-            let step_plan = manager.prepare_append(&mut table, 1, true)?;
+            let (step_plan, step_retired_cow) =
+                manager.prepare_append_deferred_cow(&mut table, 1, true)?;
             peak_blocks_used = peak_blocks_used.max(table.num_blocks());
             if let Some(cow) = step_plan.cow_copy {
-                engine.apply_cow_copy(pool, cow)?;
+                let cow_res = engine.apply_cow_copy(pool, cow);
+                if let Some(old_src) = step_retired_cow {
+                    let cow_fence = engine.record_completion_fence(pool).ok().flatten();
+                    manager.release_handle(old_src, cow_fence)?;
+                }
+                cow_res?;
+            } else if let Some(old_src) = step_retired_cow {
+                manager.release_handle(old_src, None)?;
             }
             let logits = engine.forward_paged(&[next_token], step_plan.start_pos, &table, pool)?;
             next_token = sample_next_token(&logits, params, &mut rng)?;

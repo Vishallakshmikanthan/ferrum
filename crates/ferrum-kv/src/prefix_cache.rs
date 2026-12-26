@@ -352,26 +352,50 @@ impl PagedKvManager {
     /// Prepares `table` to append `new_tokens`, automatically polling completed fences and
     /// evicting oldest unreferenced (`ref_count == 0`) cached prefix blocks via LRU if needed.
     ///
-    /// Preserves prefix cache residency if CoW retires a sealed cached block.
+    /// Preserves prefix cache residency if CoW retires a sealed cached block. For asynchronous
+    /// GPU callers that need to keep the CoW source block pinned until the GPU block-copy kernel
+    /// records a completion fence, prefer [`PagedKvManager::prepare_append_deferred_cow`].
     pub fn prepare_append(
         &mut self,
         table: &mut BlockTable,
         new_tokens: usize,
         wait_if_evict_fence_pending: bool,
     ) -> Result<AppendPlan> {
+        let (plan, retired_tail) =
+            self.prepare_append_deferred_cow(table, new_tokens, wait_if_evict_fence_pending)?;
+        if let Some(old_tail) = retired_tail {
+            self.release_handle(old_tail, None)?;
+        }
+        Ok(plan)
+    }
+
+    /// Like [`PagedKvManager::prepare_append`], but returns any CoW-retired source block handle
+    /// still pinned (`ref_count >= 1`) so an async GPU caller can enqueue `paged_kv_copy_block`,
+    /// record a completion fence, and then call [`PagedKvManager::release_handle`].
+    pub fn prepare_append_deferred_cow(
+        &mut self,
+        table: &mut BlockTable,
+        new_tokens: usize,
+        wait_if_evict_fence_pending: bool,
+    ) -> Result<(AppendPlan, Option<BlockHandle>)> {
         let _ = self.allocator.poll_reclaim()?;
         let needed = self
             .allocator
             .blocks_required_for_append(table, new_tokens)?;
         self.ensure_free_blocks(needed, wait_if_evict_fence_pending)?;
+        self.allocator
+            .append_tokens_plan_deferred(table, new_tokens)
+    }
 
-        let (plan, retired_tail) = self
-            .allocator
-            .append_tokens_plan_deferred(table, new_tokens)?;
-        if let Some(old_tail) = retired_tail {
-            self.release_single_handle(old_tail, None)?;
-        }
-        Ok(plan)
+    /// Releases one active block handle (for example, a CoW source handle returned by
+    /// [`PagedKvManager::prepare_append_deferred_cow`]) guarded by `fence`, preserving
+    /// prefix-cache LRU residency if the handle is indexed and sealed.
+    pub fn release_handle(
+        &mut self,
+        handle: BlockHandle,
+        fence: Option<SharedFence>,
+    ) -> Result<()> {
+        self.release_single_handle(handle, fence)
     }
 
     /// Seals and indexes all newly completed full blocks in `table` covering `tokens` under `namespace`.
@@ -847,5 +871,231 @@ mod tests {
         mgr.release_sequence(&mut td, None).expect("rel td");
         mgr.assert_invariants().expect("invariants");
         assert_eq!(mgr.allocator_stats().allocated_blocks, 0);
+    }
+
+    #[test]
+    fn deferred_cow_release_pins_source_block_until_copy_fence_completes() {
+        let mut mgr = PagedKvManager::new(2, 4).expect("2-block pool");
+        let ns = base_ns("tenant-cow");
+
+        // Allocate 1 full block [1, 2, 3, 4], seal & index it, then roll back mid-block to 2 tokens.
+        let mut t = BlockTable::new(4).expect("t");
+        mgr.prepare_append(&mut t, 4, false).expect("append 4");
+        mgr.insert_full_prefix_blocks(&ns, &t, &[1, 2, 3, 4])
+            .expect("seal & index");
+        let orig_handle = t.handles()[0];
+        mgr.rollback_table(&mut t, 2, None)
+            .expect("rollback inside sealed block");
+
+        // Deferred CoW append allocates block 1 and keeps orig_handle pinned (ref_count == 1)!
+        let (plan, retired) = mgr
+            .prepare_append_deferred_cow(&mut t, 1, false)
+            .expect("deferred cow");
+        assert!(plan.cow_copy.is_some());
+        let old_src = retired.expect("retired CoW source handle");
+        assert_eq!(old_src, orig_handle);
+        assert_eq!(mgr.allocator_stats().allocated_blocks, 2);
+        assert_eq!(mgr.allocator_stats().cached_evictable_blocks, 0);
+
+        // Caller runs async GPU copy kernel, records fence, and releases old_src guarded by fence.
+        let cow_fence = ManualFence::new();
+        mgr.release_handle(old_src, Some(cow_fence.clone()))
+            .expect("release old_src with fence");
+        assert_eq!(mgr.allocator_stats().allocated_blocks, 1);
+        assert_eq!(mgr.allocator_stats().cached_evictable_blocks, 1);
+
+        // Non-blocking eviction MUST refuse to overwrite old_src while cow_fence is incomplete!
+        assert!(!mgr.evict_one_lru(false).expect("non-blocking evict"));
+        cow_fence.signal();
+        assert!(mgr.evict_one_lru(false).expect("evict after fence"));
+
+        mgr.release_sequence(&mut t, None).expect("cleanup");
+        mgr.assert_invariants().expect("invariants");
+        assert_eq!(mgr.allocator_stats().free_blocks, 2);
+    }
+
+    #[test]
+    fn property_test_multitenant_prefix_cache_lru_cow_fences_and_zero_leaks() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn gen_range(&mut self, n: usize) -> usize {
+                (self.next_u64() as usize) % n
+            }
+        }
+
+        const BLOCK_SIZE: usize = 4;
+        const NUM_BLOCKS: usize = 16;
+        const STEPS: usize = 1_500;
+
+        let tenants = [
+            base_ns("tenant-0"),
+            base_ns("tenant-1"),
+            base_ns("tenant-2"),
+            base_ns("tenant-3"),
+        ];
+        // Shared system prompts per tenant (each 8 tokens = 2 full blocks) to generate realistic hits.
+        let shared_prefixes: [[u32; 8]; 4] = [
+            [100, 101, 102, 103, 104, 105, 106, 107],
+            [100, 101, 102, 103, 104, 105, 106, 107], // identical tokens, DIFFERENT tenant!
+            [200, 201, 202, 203, 204, 205, 206, 207],
+            [300, 301, 302, 303, 304, 305, 306, 307],
+        ];
+
+        let mut rng = SplitMix64(0x5055_0504_CAFE_BABE);
+        let mut mgr = PagedKvManager::new(NUM_BLOCKS, BLOCK_SIZE).expect("mgr");
+        // Physical shadow memory stores `(tenant_idx, token_id)` per `(phys_block, slot)` so ANY
+        // cross-tenant hit or CoW corruption fails immediately!
+        let mut phys_shadow = vec![[(usize::MAX, 0u32); BLOCK_SIZE]; NUM_BLOCKS];
+        let mut active: Vec<(usize, BlockTable, Vec<u32>)> = Vec::new();
+        let mut fences: Vec<Arc<ManualFence>> = Vec::new();
+
+        for _ in 0..STEPS {
+            match rng.gen_range(100) {
+                // 0..34: New prompt arrival with prefix lookup + suffix append + prefix insert
+                0..=33 if active.len() < 6 => {
+                    let t_idx = rng.gen_range(tenants.len());
+                    let suffix_len = 1 + rng.gen_range(7);
+                    let mut prompt = shared_prefixes[t_idx].to_vec();
+                    for _ in 0..suffix_len {
+                        prompt.push(1000 + (rng.gen_range(20) as u32));
+                    }
+
+                    let matched = mgr
+                        .match_and_acquire_prefix(&tenants[t_idx], &prompt)
+                        .expect("match");
+                    // Verify EVERY matched prefix token came from THIS tenant and exact token value!
+                    for (pos, &tok) in prompt.iter().enumerate().take(matched.matched_tokens) {
+                        let (bid, off) = matched.block_table.slot_for_position(pos).expect("slot");
+                        assert_eq!(
+                            phys_shadow[bid.as_usize()][off],
+                            (t_idx, tok),
+                            "cross-tenant leak or corrupt prefix block at pos {pos}!"
+                        );
+                    }
+
+                    let mut table = matched.block_table;
+                    let suffix = &prompt[matched.matched_tokens..];
+                    match mgr.prepare_append_deferred_cow(&mut table, suffix.len(), false) {
+                        Ok((plan, retired)) => {
+                            if let Some(cow) = plan.cow_copy {
+                                for s in 0..cow.valid_tokens {
+                                    phys_shadow[cow.dst_block.as_usize()][s] =
+                                        phys_shadow[cow.src_block.as_usize()][s];
+                                }
+                            }
+                            if let Some(old) = retired {
+                                let mf = ManualFence::new();
+                                fences.push(mf.clone());
+                                mgr.release_handle(old, Some(mf)).expect("rel cow");
+                            }
+                            for (i, &tok) in suffix.iter().enumerate() {
+                                let (bid, off) =
+                                    table.slot_for_position(plan.start_pos + i).expect("slot");
+                                phys_shadow[bid.as_usize()][off] = (t_idx, tok);
+                            }
+                            let _ = mgr
+                                .insert_full_prefix_blocks(&tenants[t_idx], &table, &prompt)
+                                .expect("insert prefix");
+                            active.push((t_idx, table, prompt));
+                        }
+                        Err(FerrumError::OutOfBounds { .. }) => {
+                            mgr.release_sequence(&mut table, None).expect("release OOM");
+                        }
+                        Err(err) => panic!("unexpected error: {err}"),
+                    }
+                }
+                // 34..58: Append 1..3 decode tokens (exercising CoW & LRU eviction under pressure)
+                34..=57 if !active.is_empty() => {
+                    let idx = rng.gen_range(active.len());
+                    let count = 1 + rng.gen_range(3);
+                    let (t_idx, ref mut table, ref mut tokens) = active[idx];
+                    match mgr.prepare_append_deferred_cow(table, count, false) {
+                        Ok((plan, retired)) => {
+                            if let Some(cow) = plan.cow_copy {
+                                for s in 0..cow.valid_tokens {
+                                    phys_shadow[cow.dst_block.as_usize()][s] =
+                                        phys_shadow[cow.src_block.as_usize()][s];
+                                }
+                            }
+                            if let Some(old) = retired {
+                                mgr.release_handle(old, None).expect("rel cow");
+                            }
+                            for i in 0..count {
+                                let tok = 2000 + (rng.gen_range(500) as u32);
+                                let (bid, off) =
+                                    table.slot_for_position(plan.start_pos + i).expect("slot");
+                                phys_shadow[bid.as_usize()][off] = (t_idx, tok);
+                                tokens.push(tok);
+                            }
+                        }
+                        Err(FerrumError::OutOfBounds { .. }) => {}
+                        Err(err) => panic!("unexpected decode append error: {err}"),
+                    }
+                }
+                // 58..68: Fork an active sequence (same tenant)
+                58..=67 if !active.is_empty() && active.len() < 7 => {
+                    let idx = rng.gen_range(active.len());
+                    let (t_idx, ref table, ref tokens) = active[idx];
+                    let forked = mgr.fork_table(table).expect("fork");
+                    active.push((t_idx, forked, tokens.clone()));
+                }
+                // 68..88: Release a sequence with optional async fence
+                68..=87 if !active.is_empty() => {
+                    let idx = rng.gen_range(active.len());
+                    let (_, mut table, _) = active.swap_remove(idx);
+                    let fence: Option<SharedFence> = if rng.gen_range(2) == 0 {
+                        let mf = ManualFence::new();
+                        fences.push(mf.clone());
+                        Some(mf)
+                    } else {
+                        None
+                    };
+                    mgr.release_sequence(&mut table, fence).expect("release");
+                }
+                // 88..100: Signal pending fences and poll reclamation
+                _ => {
+                    if !fences.is_empty() {
+                        let idx = rng.gen_range(fences.len());
+                        let mf = fences.swap_remove(idx);
+                        mf.signal();
+                    }
+                    let _ = mgr.poll_reclaim().expect("poll");
+                }
+            }
+
+            mgr.assert_invariants().expect("step invariants");
+            for (t_idx, table, tokens) in &active {
+                assert_eq!(table.num_tokens(), tokens.len());
+                for (pos, &tok) in tokens.iter().enumerate() {
+                    let (bid, off) = table.slot_for_position(pos).expect("pos");
+                    assert_eq!(phys_shadow[bid.as_usize()][off], (*t_idx, tok));
+                }
+            }
+        }
+
+        // Shutdown: release all active sequences, signal all fences, drain LRU, verify ZERO leaks!
+        for (_, mut table, _) in active.drain(..) {
+            mgr.release_sequence(&mut table, None).expect("cleanup");
+        }
+        for mf in fences.drain(..) {
+            mf.signal();
+        }
+        let _ = mgr.wait_and_reclaim_all().expect("reclaim all");
+        while mgr.evict_one_lru(true).expect("evict all") {}
+        mgr.assert_invariants().expect("final invariants");
+        assert_eq!(mgr.allocator_stats().free_blocks, NUM_BLOCKS);
+        assert_eq!(mgr.allocator_stats().allocated_blocks, 0);
+        assert!(mgr.prefix_metrics().block_hits > 0, "must hit prefix cache");
+        assert!(
+            mgr.prefix_metrics().evictions > 0,
+            "must exercise LRU eviction"
+        );
     }
 }
