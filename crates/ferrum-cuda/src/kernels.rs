@@ -63,11 +63,14 @@ pub struct CudaKernels {
     mod_rope: CuModule,
     mod_transformer: CuModule,
     mod_paged_attention: CuModule,
+    mod_fused_ops: CuModule,
+    mod_gemm_tiled: CuModule,
 
     // P02 core FP32 kernels
     fn_vector_add_f32: CuFunction,
     fn_silu_f32: CuFunction,
     fn_silu_mul_f32: CuFunction,
+    fn_mem_copy_f32: CuFunction,
     fn_reduce_sum_f32: CuFunction,
     fn_softmax_f32: CuFunction,
     fn_rms_norm_f32: CuFunction,
@@ -94,6 +97,15 @@ pub struct CudaKernels {
     fn_paged_kv_write_ragged: TypedKernelTriple,
     fn_paged_gqa_attention_ragged: TypedKernelTriple,
     fn_gather_rows: TypedKernelTriple,
+
+    // P07-T02 fused ops, warp-cooperative & split-K paged attention, and tiled GEMM
+    fn_fused_add_rms_norm: TypedKernelTriple,
+    fn_fused_q_bias_rope: TypedKernelTriple,
+    fn_fused_kv_bias_rope_paged_write_ragged: TypedKernelTriple,
+    fn_paged_gqa_attention_ragged_v2: TypedKernelTriple,
+    fn_paged_gqa_attention_splitk: TypedKernelTriple,
+    fn_paged_gqa_splitk_reduce: TypedKernelTriple,
+    fn_tiled_gemm_nt: TypedKernelTriple,
 }
 
 /// GPU CSR metadata describing a packed ragged batch across `num_seqs` active sequences
@@ -144,7 +156,7 @@ impl CudaKernels {
             ctx.make_current()?;
             let api = ctx.api();
 
-            let mut loaded_modules: Vec<CuModule> = Vec::with_capacity(5);
+            let mut loaded_modules: Vec<CuModule> = Vec::with_capacity(7);
             let mut load_mod = |bytes: &[u8]| -> Result<CuModule> {
                 match api.module_load_data(bytes) {
                     Ok(m) => {
@@ -166,6 +178,8 @@ impl CudaKernels {
             let mod_rope = load_mod(embedded::ROPE_CUBIN)?;
             let mod_transformer = load_mod(embedded::TRANSFORMER_CUBIN)?;
             let mod_paged_attention = load_mod(embedded::PAGED_ATTENTION_CUBIN)?;
+            let mod_fused_ops = load_mod(embedded::FUSED_OPS_CUBIN)?;
+            let mod_gemm_tiled = load_mod(embedded::GEMM_TILED_CUBIN)?;
 
             let lookup = |module: CuModule, name: &CStr| -> Result<CuFunction> {
                 // SAFETY: `module` is a live `CUmodule` loaded on the active context above.
@@ -175,6 +189,7 @@ impl CudaKernels {
             let fn_vector_add_f32 = lookup(mod_elementwise, c"ferrum_vector_add_f32")?;
             let fn_silu_f32 = lookup(mod_elementwise, c"ferrum_silu_f32")?;
             let fn_silu_mul_f32 = lookup(mod_elementwise, c"ferrum_silu_mul_f32")?;
+            let fn_mem_copy_f32 = lookup(mod_elementwise, c"ferrum_mem_copy_f32")?;
             let fn_reduce_sum_f32 = lookup(mod_reductions, c"ferrum_reduce_sum_f32")?;
             let fn_softmax_f32 = lookup(mod_reductions, c"ferrum_softmax_f32")?;
             let fn_rms_norm_f32 = lookup(mod_reductions, c"ferrum_rms_norm_f32")?;
@@ -269,6 +284,68 @@ impl CudaKernels {
                 f16_fn: lookup(mod_paged_attention, c"ferrum_gather_rows_f16")?,
                 bf16_fn: lookup(mod_paged_attention, c"ferrum_gather_rows_bf16")?,
             };
+            let fn_fused_add_rms_norm = TypedKernelTriple {
+                f32_fn: lookup(mod_fused_ops, c"ferrum_fused_add_rms_norm_f32")?,
+                f16_fn: lookup(mod_fused_ops, c"ferrum_fused_add_rms_norm_f16")?,
+                bf16_fn: lookup(mod_fused_ops, c"ferrum_fused_add_rms_norm_bf16")?,
+            };
+            let fn_fused_q_bias_rope = TypedKernelTriple {
+                f32_fn: lookup(mod_fused_ops, c"ferrum_fused_q_bias_rope_f32")?,
+                f16_fn: lookup(mod_fused_ops, c"ferrum_fused_q_bias_rope_f16")?,
+                bf16_fn: lookup(mod_fused_ops, c"ferrum_fused_q_bias_rope_bf16")?,
+            };
+            let fn_fused_kv_bias_rope_paged_write_ragged = TypedKernelTriple {
+                f32_fn: lookup(
+                    mod_fused_ops,
+                    c"ferrum_fused_kv_bias_rope_paged_write_ragged_f32",
+                )?,
+                f16_fn: lookup(
+                    mod_fused_ops,
+                    c"ferrum_fused_kv_bias_rope_paged_write_ragged_f16",
+                )?,
+                bf16_fn: lookup(
+                    mod_fused_ops,
+                    c"ferrum_fused_kv_bias_rope_paged_write_ragged_bf16",
+                )?,
+            };
+            let fn_paged_gqa_attention_ragged_v2 = TypedKernelTriple {
+                f32_fn: lookup(
+                    mod_paged_attention,
+                    c"ferrum_paged_gqa_attention_ragged_v2_f32",
+                )?,
+                f16_fn: lookup(
+                    mod_paged_attention,
+                    c"ferrum_paged_gqa_attention_ragged_v2_f16",
+                )?,
+                bf16_fn: lookup(
+                    mod_paged_attention,
+                    c"ferrum_paged_gqa_attention_ragged_v2_bf16",
+                )?,
+            };
+            let fn_paged_gqa_attention_splitk = TypedKernelTriple {
+                f32_fn: lookup(
+                    mod_paged_attention,
+                    c"ferrum_paged_gqa_attention_splitk_f32",
+                )?,
+                f16_fn: lookup(
+                    mod_paged_attention,
+                    c"ferrum_paged_gqa_attention_splitk_f16",
+                )?,
+                bf16_fn: lookup(
+                    mod_paged_attention,
+                    c"ferrum_paged_gqa_attention_splitk_bf16",
+                )?,
+            };
+            let fn_paged_gqa_splitk_reduce = TypedKernelTriple {
+                f32_fn: lookup(mod_paged_attention, c"ferrum_paged_gqa_splitk_reduce_f32")?,
+                f16_fn: lookup(mod_paged_attention, c"ferrum_paged_gqa_splitk_reduce_f16")?,
+                bf16_fn: lookup(mod_paged_attention, c"ferrum_paged_gqa_splitk_reduce_bf16")?,
+            };
+            let fn_tiled_gemm_nt = TypedKernelTriple {
+                f32_fn: lookup(mod_gemm_tiled, c"ferrum_tiled_gemm_nt_f32")?,
+                f16_fn: lookup(mod_gemm_tiled, c"ferrum_tiled_gemm_nt_f16")?,
+                bf16_fn: lookup(mod_gemm_tiled, c"ferrum_tiled_gemm_nt_bf16")?,
+            };
 
             Ok(Self {
                 ctx,
@@ -277,9 +354,12 @@ impl CudaKernels {
                 mod_rope,
                 mod_transformer,
                 mod_paged_attention,
+                mod_fused_ops,
+                mod_gemm_tiled,
                 fn_vector_add_f32,
                 fn_silu_f32,
                 fn_silu_mul_f32,
+                fn_mem_copy_f32,
                 fn_reduce_sum_f32,
                 fn_softmax_f32,
                 fn_rms_norm_f32,
@@ -300,6 +380,13 @@ impl CudaKernels {
                 fn_paged_kv_write_ragged,
                 fn_paged_gqa_attention_ragged,
                 fn_gather_rows,
+                fn_fused_add_rms_norm,
+                fn_fused_q_bias_rope,
+                fn_fused_kv_bias_rope_paged_write_ragged,
+                fn_paged_gqa_attention_ragged_v2,
+                fn_paged_gqa_attention_splitk,
+                fn_paged_gqa_splitk_reduce,
+                fn_tiled_gemm_nt,
             })
         }
     }
@@ -307,6 +394,55 @@ impl CudaKernels {
     // -----------------------------------------------------------------------
     // P02 FP32 kernels (preserved untouched for existing tests & benchmarks)
     // -----------------------------------------------------------------------
+
+    /// Launches vectorized 128-bit streaming VRAM copy (`dst[i] = src[i]`) for empirical
+    /// DRAM bandwidth measurement (P07-T01 Roofline baseline).
+    pub fn mem_copy_f32(
+        &self,
+        src: &DeviceBuffer<f32>,
+        dst: &mut DeviceBuffer<f32>,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        if src.len() != dst.len() {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "mem_copy_f32 requires equal lengths, got src={}, dst={}",
+                    src.len(),
+                    dst.len()
+                ),
+            });
+        }
+        let n = src.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let work_items = n.div_ceil(4).max(1);
+        let grid_x = checked_grid_1d(work_items, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?
+            .min(self.ctx.sm_count().saturating_mul(32).max(1));
+        let mut src_ptr = src.device_ptr();
+        let mut dst_ptr = dst.device_ptr();
+        let mut n_u64 = n as u64;
+        let mut params: [*mut c_void; 3] = [
+            std::ptr::from_mut(&mut src_ptr).cast(),
+            std::ptr::from_mut(&mut dst_ptr).cast(),
+            std::ptr::from_mut(&mut n_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_mem_copy_f32(const float*, float*, unsigned long long)`
+        // in `kernels/cuda/elementwise.cu`. `cuMemAlloc` aligns device allocations to >=256 bytes,
+        // satisfying `float4` 16-byte alignment; bounds (`n`) and grid dims are validated above.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                self.fn_mem_copy_f32,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
 
     /// Launches elementwise vector/residual addition: `out[i] = a[i] + b[i]`.
     pub fn vector_add_f32(
@@ -2107,13 +2243,711 @@ impl CudaKernels {
             )
         }
     }
+
+    // -----------------------------------------------------------------------
+    // P07-T02 Fused Transformer Ops, Warp-Coop/Split-K Attention & Tiled GEMM
+    // -----------------------------------------------------------------------
+
+    /// Fused in-place residual add + RMSNorm:
+    /// `h[r, c] += residual[r, c]; norm_out[r, c] = rms_norm(h[r, :]) * weight[c]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_add_rms_norm(
+        &self,
+        h: &mut GpuFloatBuffer,
+        residual: &GpuFloatBuffer,
+        weight: &GpuFloatBuffer,
+        norm_out: &mut GpuFloatBuffer,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(h, &[residual, weight, norm_out])?;
+        validate_rms_norm_args(rows, hidden, eps, h.len(), weight.len(), norm_out.len())?;
+        if residual.len() != h.len() {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "fused_add_rms_norm residual length ({}) != h length ({})",
+                    residual.len(),
+                    h.len()
+                ),
+            });
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+
+        let func = self.fn_fused_add_rms_norm.select(dtype)?;
+        let grid_x = checked_rows_grid(rows, self.ctx.max_grid_dim_x())?;
+        let mut h_ptr = h.device_ptr();
+        let mut res_ptr = residual.device_ptr();
+        let mut w_ptr = weight.device_ptr();
+        let mut out_ptr = norm_out.device_ptr();
+        let mut rows_u64 = rows as u64;
+        let mut hidden_u64 = hidden as u64;
+        let mut eps_val = eps;
+        let mut params: [*mut c_void; 7] = [
+            std::ptr::from_mut(&mut h_ptr).cast(),
+            std::ptr::from_mut(&mut res_ptr).cast(),
+            std::ptr::from_mut(&mut w_ptr).cast(),
+            std::ptr::from_mut(&mut out_ptr).cast(),
+            std::ptr::from_mut(&mut rows_u64).cast(),
+            std::ptr::from_mut(&mut hidden_u64).cast(),
+            std::ptr::from_mut(&mut eps_val).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_fused_add_rms_norm_{f32,f16,bf16}` in `fused_ops.cu`.
+        // Matching dtypes, lengths, `eps`, and grid bounds are validated above.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Fused Q bias + `[T, H_q, D] -> [H_q, T, D]` transpose + fast FP32 half-split RoPE.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_q_bias_rope(
+        &self,
+        q_shd: &GpuFloatBuffer,
+        q_bias: Option<&GpuFloatBuffer>,
+        positions: &DeviceBuffer<u32>,
+        q_rot: &mut GpuFloatBuffer,
+        total_tokens: usize,
+        h_q: usize,
+        head_dim: usize,
+        rope_theta: f32,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = match q_bias {
+            Some(b) => require_matching_dtype(q_shd, &[b, q_rot])?,
+            None => require_matching_dtype(q_shd, &[q_rot])?,
+        };
+        if h_q == 0 || head_dim == 0 || !head_dim.is_multiple_of(2) {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "fused_q_bias_rope requires h_q > 0 and even head_dim > 0, got h_q={h_q}, head_dim={head_dim}"
+                ),
+            });
+        }
+        if !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(FerrumError::invalid_input(format!(
+                "fused_q_bias_rope requires finite rope_theta > 0, got {rope_theta}"
+            )));
+        }
+        if positions.len() != total_tokens {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "fused_q_bias_rope positions len ({}) != total_tokens ({total_tokens})",
+                    positions.len()
+                ),
+            });
+        }
+        let q_dim = h_q.checked_mul(head_dim).ok_or(FerrumError::Overflow {
+            context: "fused_q_bias_rope q_dim",
+        })?;
+        let total_elems = total_tokens
+            .checked_mul(q_dim)
+            .ok_or(FerrumError::Overflow {
+                context: "fused_q_bias_rope total_elems",
+            })?;
+        if q_shd.len() != total_elems || q_rot.len() != total_elems {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "fused_q_bias_rope buffer mismatch: expected {total_elems}, q_shd={}, q_rot={}",
+                    q_shd.len(),
+                    q_rot.len()
+                ),
+            });
+        }
+        if let Some(b) = q_bias
+            && b.len() != q_dim
+        {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "fused_q_bias_rope q_bias len ({}) != q_dim ({q_dim})",
+                    b.len()
+                ),
+            });
+        }
+        if total_elems == 0 {
+            return Ok(());
+        }
+
+        let func = self.fn_fused_q_bias_rope.select(dtype)?;
+        let total_pairs = total_elems / 2;
+        let grid_x = checked_grid_1d(total_pairs, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
+        let mut q_ptr = q_shd.device_ptr();
+        let mut bias_ptr: u64 = q_bias.map_or(0, GpuFloatBuffer::device_ptr);
+        let mut pos_ptr = positions.device_ptr();
+        let mut out_ptr = q_rot.device_ptr();
+        let mut t_u64 = total_tokens as u64;
+        let mut hq_u64 = h_q as u64;
+        let mut d_u64 = head_dim as u64;
+        let mut log_theta = rope_theta.ln();
+        let mut params: [*mut c_void; 8] = [
+            std::ptr::from_mut(&mut q_ptr).cast(),
+            std::ptr::from_mut(&mut bias_ptr).cast(),
+            std::ptr::from_mut(&mut pos_ptr).cast(),
+            std::ptr::from_mut(&mut out_ptr).cast(),
+            std::ptr::from_mut(&mut t_u64).cast(),
+            std::ptr::from_mut(&mut hq_u64).cast(),
+            std::ptr::from_mut(&mut d_u64).cast(),
+            std::ptr::from_mut(&mut log_theta).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_fused_q_bias_rope_{f32,f16,bf16}` in `fused_ops.cu`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Fused K/V bias + fast FP32 K-RoPE + ragged CSR paged KV pool scatter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_kv_bias_rope_paged_write_ragged(
+        &self,
+        k_shd: &GpuFloatBuffer,
+        k_bias: Option<&GpuFloatBuffer>,
+        v_shd: &GpuFloatBuffer,
+        v_bias: Option<&GpuFloatBuffer>,
+        k_pool: &mut GpuFloatBuffer,
+        v_pool: &mut GpuFloatBuffer,
+        meta: RaggedPagedKvMeta<'_>,
+        num_kv_heads: usize,
+        total_tokens: usize,
+        head_dim: usize,
+        block_size: usize,
+        num_pool_blocks: usize,
+        rope_theta: f32,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let mut refs: Vec<&GpuFloatBuffer> = vec![v_shd, k_pool, v_pool];
+        if let Some(kb) = k_bias {
+            refs.push(kb);
+        }
+        if let Some(vb) = v_bias {
+            refs.push(vb);
+        }
+        let dtype = require_matching_dtype(k_shd, &refs)?;
+        if num_kv_heads == 0 || head_dim == 0 || !head_dim.is_multiple_of(2) || block_size == 0 {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "fused_kv_bias_rope_paged_write_ragged invalid dims: h_kv={num_kv_heads}, head_dim={head_dim}, block_size={block_size}"
+                ),
+            });
+        }
+        if !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(FerrumError::invalid_input(format!(
+                "fused_kv_bias_rope_paged_write_ragged requires finite rope_theta > 0, got {rope_theta}"
+            )));
+        }
+        let num_seqs = validate_ragged_meta(&meta, total_tokens)?;
+        let kv_dim = num_kv_heads
+            .checked_mul(head_dim)
+            .ok_or(FerrumError::Overflow {
+                context: "fused_kv_bias_rope kv_dim",
+            })?;
+        let src_elems = total_tokens
+            .checked_mul(kv_dim)
+            .ok_or(FerrumError::Overflow {
+                context: "fused_kv_bias_rope src_elems",
+            })?;
+        let pool_elems = num_pool_blocks
+            .checked_mul(num_kv_heads)
+            .and_then(|v| v.checked_mul(block_size))
+            .and_then(|v| v.checked_mul(head_dim))
+            .ok_or(FerrumError::Overflow {
+                context: "fused_kv_bias_rope pool_elems",
+            })?;
+        if k_shd.len() != src_elems || v_shd.len() != src_elems {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "fused_kv_bias_rope src mismatch: expected {src_elems}, k={}, v={}",
+                    k_shd.len(),
+                    v_shd.len()
+                ),
+            });
+        }
+        if k_pool.len() != pool_elems || v_pool.len() != pool_elems {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "fused_kv_bias_rope pool mismatch: expected {pool_elems}, k_pool={}, v_pool={}",
+                    k_pool.len(),
+                    v_pool.len()
+                ),
+            });
+        }
+        if let Some(kb) = k_bias
+            && kb.len() != kv_dim
+        {
+            return Err(FerrumError::InvalidShape {
+                message: format!("k_bias len ({}) != kv_dim ({kv_dim})", kb.len()),
+            });
+        }
+        if let Some(vb) = v_bias
+            && vb.len() != kv_dim
+        {
+            return Err(FerrumError::InvalidShape {
+                message: format!("v_bias len ({}) != kv_dim ({kv_dim})", vb.len()),
+            });
+        }
+        if src_elems == 0 {
+            return Ok(());
+        }
+
+        let func = self
+            .fn_fused_kv_bias_rope_paged_write_ragged
+            .select(dtype)?;
+        let total_pairs = src_elems / 2;
+        let grid_x = checked_grid_1d(total_pairs, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
+        let mut k_ptr = k_shd.device_ptr();
+        let mut kb_ptr: u64 = k_bias.map_or(0, GpuFloatBuffer::device_ptr);
+        let mut v_ptr = v_shd.device_ptr();
+        let mut vb_ptr: u64 = v_bias.map_or(0, GpuFloatBuffer::device_ptr);
+        let mut kp_ptr = k_pool.device_ptr();
+        let mut vp_ptr = v_pool.device_ptr();
+        let mut seq_ptr = meta.token_seq_ids.device_ptr();
+        let mut pos_ptr = meta.token_positions.device_ptr();
+        let mut bt_ptr = meta.flat_block_tables.device_ptr();
+        let mut off_ptr = meta.bt_offsets.device_ptr();
+        let mut len_ptr = meta.bt_lens.device_ptr();
+        let mut hkv_u64 = num_kv_heads as u64;
+        let mut tok_u64 = total_tokens as u64;
+        let mut d_u64 = head_dim as u64;
+        let mut bs_u64 = block_size as u64;
+        let mut npb_u64 = num_pool_blocks as u64;
+        let mut nseq_u64 = num_seqs as u64;
+        let mut nbt_u64 = meta.flat_block_tables.len() as u64;
+        let mut log_theta = rope_theta.ln();
+        let mut params: [*mut c_void; 19] = [
+            std::ptr::from_mut(&mut k_ptr).cast(),
+            std::ptr::from_mut(&mut kb_ptr).cast(),
+            std::ptr::from_mut(&mut v_ptr).cast(),
+            std::ptr::from_mut(&mut vb_ptr).cast(),
+            std::ptr::from_mut(&mut kp_ptr).cast(),
+            std::ptr::from_mut(&mut vp_ptr).cast(),
+            std::ptr::from_mut(&mut seq_ptr).cast(),
+            std::ptr::from_mut(&mut pos_ptr).cast(),
+            std::ptr::from_mut(&mut bt_ptr).cast(),
+            std::ptr::from_mut(&mut off_ptr).cast(),
+            std::ptr::from_mut(&mut len_ptr).cast(),
+            std::ptr::from_mut(&mut hkv_u64).cast(),
+            std::ptr::from_mut(&mut tok_u64).cast(),
+            std::ptr::from_mut(&mut d_u64).cast(),
+            std::ptr::from_mut(&mut bs_u64).cast(),
+            std::ptr::from_mut(&mut npb_u64).cast(),
+            std::ptr::from_mut(&mut nseq_u64).cast(),
+            std::ptr::from_mut(&mut nbt_u64).cast(),
+            std::ptr::from_mut(&mut log_theta).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_fused_kv_bias_rope_paged_write_ragged_{f32,f16,bf16}` in `fused_ops.cu`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Warp-cooperative coalesced ragged paged causal GQA attention (single-split v2).
+    ///
+    /// Requires `0 < head_dim <= 256` (fits completely in 8 FP32 registers/lane with
+    /// zero `__syncthreads()` inside the KV loop).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_gqa_attention_ragged_v2(
+        &self,
+        q: &GpuFloatBuffer,
+        k_pool: &GpuFloatBuffer,
+        v_pool: &GpuFloatBuffer,
+        meta: RaggedPagedKvMeta<'_>,
+        out: &mut GpuFloatBuffer,
+        h_q: usize,
+        h_kv: usize,
+        total_tokens: usize,
+        head_dim: usize,
+        block_size: usize,
+        num_pool_blocks: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let (dtype, num_seqs, dyn_smem_bytes, grid_x, grid_y) = validate_warp_coop_paged_attn(
+            &self.ctx,
+            q,
+            k_pool,
+            v_pool,
+            &meta,
+            out,
+            h_q,
+            h_kv,
+            total_tokens,
+            head_dim,
+            block_size,
+            num_pool_blocks,
+        )?;
+        if total_tokens == 0 {
+            return Ok(());
+        }
+
+        let func = self.fn_paged_gqa_attention_ragged_v2.select(dtype)?;
+        let mut q_ptr = q.device_ptr();
+        let mut kp_ptr = k_pool.device_ptr();
+        let mut vp_ptr = v_pool.device_ptr();
+        let mut seq_ptr = meta.token_seq_ids.device_ptr();
+        let mut pos_ptr = meta.token_positions.device_ptr();
+        let mut bt_ptr = meta.flat_block_tables.device_ptr();
+        let mut off_ptr = meta.bt_offsets.device_ptr();
+        let mut len_ptr = meta.bt_lens.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut hq_u64 = h_q as u64;
+        let mut hkv_u64 = h_kv as u64;
+        let mut tok_u64 = total_tokens as u64;
+        let mut d_u64 = head_dim as u64;
+        let mut bs_u64 = block_size as u64;
+        let mut npb_u64 = num_pool_blocks as u64;
+        let mut nseq_u64 = num_seqs as u64;
+        let mut nbt_u64 = meta.flat_block_tables.len() as u64;
+        let mut params: [*mut c_void; 17] = [
+            std::ptr::from_mut(&mut q_ptr).cast(),
+            std::ptr::from_mut(&mut kp_ptr).cast(),
+            std::ptr::from_mut(&mut vp_ptr).cast(),
+            std::ptr::from_mut(&mut seq_ptr).cast(),
+            std::ptr::from_mut(&mut pos_ptr).cast(),
+            std::ptr::from_mut(&mut bt_ptr).cast(),
+            std::ptr::from_mut(&mut off_ptr).cast(),
+            std::ptr::from_mut(&mut len_ptr).cast(),
+            std::ptr::from_mut(&mut out_ptr).cast(),
+            std::ptr::from_mut(&mut hq_u64).cast(),
+            std::ptr::from_mut(&mut hkv_u64).cast(),
+            std::ptr::from_mut(&mut tok_u64).cast(),
+            std::ptr::from_mut(&mut d_u64).cast(),
+            std::ptr::from_mut(&mut bs_u64).cast(),
+            std::ptr::from_mut(&mut npb_u64).cast(),
+            std::ptr::from_mut(&mut nseq_u64).cast(),
+            std::ptr::from_mut(&mut nbt_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_paged_gqa_attention_ragged_v2_{f32,f16,bf16}` in `paged_attention.cu`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, grid_y, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                dyn_smem_bytes,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Split-K FlashDecoding warp-cooperative ragged paged GQA attention (2-pass:
+    /// split partial online-softmax + exact log-sum-exp combine).
+    ///
+    /// Uses caller-owned scratch buffers (`partial_m`, `partial_l`, `partial_acc`)
+    /// so it executes with zero dynamic allocations and is 100% CUDA Graph capturable!
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_gqa_attention_ragged_splitk(
+        &self,
+        q: &GpuFloatBuffer,
+        k_pool: &GpuFloatBuffer,
+        v_pool: &GpuFloatBuffer,
+        meta: RaggedPagedKvMeta<'_>,
+        partial_m: &mut DeviceBuffer<f32>,
+        partial_l: &mut DeviceBuffer<f32>,
+        partial_acc: &mut DeviceBuffer<f32>,
+        out: &mut GpuFloatBuffer,
+        h_q: usize,
+        h_kv: usize,
+        total_tokens: usize,
+        head_dim: usize,
+        block_size: usize,
+        num_pool_blocks: usize,
+        num_splits: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        if num_splits == 0 {
+            return Err(FerrumError::InvalidShape {
+                message: "paged_gqa_attention_ragged_splitk requires num_splits >= 1".to_string(),
+            });
+        }
+        if num_splits == 1 {
+            return self.paged_gqa_attention_ragged_v2(
+                q,
+                k_pool,
+                v_pool,
+                meta,
+                out,
+                h_q,
+                h_kv,
+                total_tokens,
+                head_dim,
+                block_size,
+                num_pool_blocks,
+                stream,
+            );
+        }
+
+        let (dtype, num_seqs, dyn_smem_bytes, grid_x, grid_y) = validate_warp_coop_paged_attn(
+            &self.ctx,
+            q,
+            k_pool,
+            v_pool,
+            &meta,
+            out,
+            h_q,
+            h_kv,
+            total_tokens,
+            head_dim,
+            block_size,
+            num_pool_blocks,
+        )?;
+        if total_tokens == 0 {
+            return Ok(());
+        }
+
+        let grid_z = u32::try_from(num_splits).map_err(|_| FerrumError::Overflow {
+            context: "split-K num_splits u32",
+        })?;
+        let partial_slots = total_tokens
+            .checked_mul(h_q)
+            .and_then(|v| v.checked_mul(num_splits))
+            .ok_or(FerrumError::Overflow {
+                context: "split-K partial_slots",
+            })?;
+        let partial_acc_elems =
+            partial_slots
+                .checked_mul(head_dim)
+                .ok_or(FerrumError::Overflow {
+                    context: "split-K partial_acc_elems",
+                })?;
+        if partial_m.len() < partial_slots
+            || partial_l.len() < partial_slots
+            || partial_acc.len() < partial_acc_elems
+        {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "split-K scratch too small: need m/l>={partial_slots}, acc>={partial_acc_elems}; got m={}, l={}, acc={}",
+                    partial_m.len(),
+                    partial_l.len(),
+                    partial_acc.len()
+                ),
+            });
+        }
+
+        let func_split = self.fn_paged_gqa_attention_splitk.select(dtype)?;
+        let func_reduce = self.fn_paged_gqa_splitk_reduce.select(dtype)?;
+
+        // Pass 1: parallel Split-K partial online-softmax
+        let mut q_ptr = q.device_ptr();
+        let mut kp_ptr = k_pool.device_ptr();
+        let mut vp_ptr = v_pool.device_ptr();
+        let mut seq_ptr = meta.token_seq_ids.device_ptr();
+        let mut pos_ptr = meta.token_positions.device_ptr();
+        let mut bt_ptr = meta.flat_block_tables.device_ptr();
+        let mut off_ptr = meta.bt_offsets.device_ptr();
+        let mut len_ptr = meta.bt_lens.device_ptr();
+        let mut pm_ptr = partial_m.device_ptr();
+        let mut pl_ptr = partial_l.device_ptr();
+        let mut pacc_ptr = partial_acc.device_ptr();
+        let mut hq_u64 = h_q as u64;
+        let mut hkv_u64 = h_kv as u64;
+        let mut tok_u64 = total_tokens as u64;
+        let mut d_u64 = head_dim as u64;
+        let mut bs_u64 = block_size as u64;
+        let mut npb_u64 = num_pool_blocks as u64;
+        let mut nseq_u64 = num_seqs as u64;
+        let mut nbt_u64 = meta.flat_block_tables.len() as u64;
+        let mut nsplits_u64 = num_splits as u64;
+        let mut params_split: [*mut c_void; 20] = [
+            std::ptr::from_mut(&mut q_ptr).cast(),
+            std::ptr::from_mut(&mut kp_ptr).cast(),
+            std::ptr::from_mut(&mut vp_ptr).cast(),
+            std::ptr::from_mut(&mut seq_ptr).cast(),
+            std::ptr::from_mut(&mut pos_ptr).cast(),
+            std::ptr::from_mut(&mut bt_ptr).cast(),
+            std::ptr::from_mut(&mut off_ptr).cast(),
+            std::ptr::from_mut(&mut len_ptr).cast(),
+            std::ptr::from_mut(&mut pm_ptr).cast(),
+            std::ptr::from_mut(&mut pl_ptr).cast(),
+            std::ptr::from_mut(&mut pacc_ptr).cast(),
+            std::ptr::from_mut(&mut hq_u64).cast(),
+            std::ptr::from_mut(&mut hkv_u64).cast(),
+            std::ptr::from_mut(&mut tok_u64).cast(),
+            std::ptr::from_mut(&mut d_u64).cast(),
+            std::ptr::from_mut(&mut bs_u64).cast(),
+            std::ptr::from_mut(&mut npb_u64).cast(),
+            std::ptr::from_mut(&mut nseq_u64).cast(),
+            std::ptr::from_mut(&mut nbt_u64).cast(),
+            std::ptr::from_mut(&mut nsplits_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_paged_gqa_attention_splitk_{f32,f16,bf16}` in `paged_attention.cu`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func_split,
+                [grid_x, grid_y, grid_z],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                dyn_smem_bytes,
+                stream.raw(),
+                &mut params_split,
+            )?;
+        }
+
+        // Pass 2: exact log-sum-exp combine over `num_splits` -> `out[total_tokens, h_q * head_dim]`
+        let reduce_block_x = ((head_dim as u32).div_ceil(32) * 32).clamp(32, 256);
+        let mut out_ptr = out.device_ptr();
+        let mut params_reduce: [*mut c_void; 10] = [
+            std::ptr::from_mut(&mut pm_ptr).cast(),
+            std::ptr::from_mut(&mut pl_ptr).cast(),
+            std::ptr::from_mut(&mut pacc_ptr).cast(),
+            std::ptr::from_mut(&mut seq_ptr).cast(),
+            std::ptr::from_mut(&mut out_ptr).cast(),
+            std::ptr::from_mut(&mut hq_u64).cast(),
+            std::ptr::from_mut(&mut tok_u64).cast(),
+            std::ptr::from_mut(&mut d_u64).cast(),
+            std::ptr::from_mut(&mut nseq_u64).cast(),
+            std::ptr::from_mut(&mut nsplits_u64).cast(),
+        ];
+
+        // SAFETY: Parameter layout matches `ferrum_paged_gqa_splitk_reduce_{f32,f16,bf16}` in `paged_attention.cu`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func_reduce,
+                [grid_x, grid_y, 1],
+                [reduce_block_x, 1, 1],
+                0,
+                stream.raw(),
+                &mut params_reduce,
+            )
+        }
+    }
+
+    /// Launches custom 64x64x16 shared-memory + 4x4 register-blocked tiled GEMM:
+    /// `Y[M, N] = X[M, K] @ W[N, K]^T (+ optional bias[N])` with FP32 accumulation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tiled_gemm_nt(
+        &self,
+        x: &GpuFloatBuffer,
+        w: &GpuFloatBuffer,
+        bias: Option<&GpuFloatBuffer>,
+        y: &mut GpuFloatBuffer,
+        m: usize,
+        k: usize,
+        n: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = match bias {
+            Some(b) => require_matching_dtype(x, &[w, b, y])?,
+            None => require_matching_dtype(x, &[w, y])?,
+        };
+        let exp_x = m.checked_mul(k).ok_or(FerrumError::Overflow {
+            context: "tiled_gemm_nt M*K",
+        })?;
+        let exp_w = n.checked_mul(k).ok_or(FerrumError::Overflow {
+            context: "tiled_gemm_nt N*K",
+        })?;
+        let exp_y = m.checked_mul(n).ok_or(FerrumError::Overflow {
+            context: "tiled_gemm_nt M*N",
+        })?;
+        if x.len() != exp_x || w.len() != exp_w || y.len() != exp_y {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "tiled_gemm_nt mismatch for M={m}, K={k}, N={n}: expected (X={exp_x}, W={exp_w}, Y={exp_y}), got ({}, {}, {})",
+                    x.len(),
+                    w.len(),
+                    y.len()
+                ),
+            });
+        }
+        if let Some(b) = bias
+            && b.len() != n
+        {
+            return Err(FerrumError::InvalidShape {
+                message: format!("tiled_gemm_nt bias len ({}) != N ({n})", b.len()),
+            });
+        }
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+
+        let grid_x = u32::try_from(n.div_ceil(64)).map_err(|_| FerrumError::Overflow {
+            context: "tiled_gemm_nt grid_x",
+        })?;
+        let grid_y = u32::try_from(m.div_ceil(64)).map_err(|_| FerrumError::Overflow {
+            context: "tiled_gemm_nt grid_y",
+        })?;
+        if grid_x > self.ctx.max_grid_dim_x() || grid_y > self.ctx.max_grid_dim_y() {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "tiled_gemm_nt grid ({grid_x}, {grid_y}) exceeds device limits ({}, {})",
+                    self.ctx.max_grid_dim_x(),
+                    self.ctx.max_grid_dim_y()
+                ),
+            });
+        }
+
+        let func = self.fn_tiled_gemm_nt.select(dtype)?;
+        let mut x_ptr = x.device_ptr();
+        let mut w_ptr = w.device_ptr();
+        let mut b_ptr: u64 = bias.map_or(0, GpuFloatBuffer::device_ptr);
+        let mut y_ptr = y.device_ptr();
+        let mut m_u64 = m as u64;
+        let mut k_u64 = k as u64;
+        let mut n_u64 = n as u64;
+        let mut params: [*mut c_void; 7] = [
+            std::ptr::from_mut(&mut x_ptr).cast(),
+            std::ptr::from_mut(&mut w_ptr).cast(),
+            std::ptr::from_mut(&mut b_ptr).cast(),
+            std::ptr::from_mut(&mut y_ptr).cast(),
+            std::ptr::from_mut(&mut m_u64).cast(),
+            std::ptr::from_mut(&mut k_u64).cast(),
+            std::ptr::from_mut(&mut n_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_tiled_gemm_nt_{f32,f16,bf16}` in `gemm_tiled.cu`.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, grid_y, 1],
+                [16, 16, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
 }
 
 impl Drop for CudaKernels {
     fn drop(&mut self) {
         let _ = self.ctx.make_current();
         let _ = self.ctx.synchronize();
-        // SAFETY: All five modules were loaded by `CudaKernels::load` and context is synchronized.
+        // SAFETY: All seven modules were loaded by `CudaKernels::load` and context is synchronized.
+        let _ = unsafe { self.ctx.api().module_unload(self.mod_gemm_tiled) };
+        // SAFETY: Module owned by `self` and context is synchronized.
+        let _ = unsafe { self.ctx.api().module_unload(self.mod_fused_ops) };
+        // SAFETY: Module owned by `self` and context is synchronized.
         let _ = unsafe { self.ctx.api().module_unload(self.mod_paged_attention) };
         // SAFETY: Module owned by `self` and context is synchronized.
         let _ = unsafe { self.ctx.api().module_unload(self.mod_transformer) };
@@ -2124,6 +2958,104 @@ impl Drop for CudaKernels {
         // SAFETY: Module owned by `self` and context is synchronized.
         let _ = unsafe { self.ctx.api().module_unload(self.mod_elementwise) };
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_warp_coop_paged_attn(
+    ctx: &CudaContext,
+    q: &GpuFloatBuffer,
+    k_pool: &GpuFloatBuffer,
+    v_pool: &GpuFloatBuffer,
+    meta: &RaggedPagedKvMeta<'_>,
+    out: &GpuFloatBuffer,
+    h_q: usize,
+    h_kv: usize,
+    total_tokens: usize,
+    head_dim: usize,
+    block_size: usize,
+    num_pool_blocks: usize,
+) -> Result<(DType, usize, u32, u32, u32)> {
+    let dtype = require_matching_dtype(q, &[k_pool, v_pool, out])?;
+    if h_q == 0 || h_kv == 0 || !h_q.is_multiple_of(h_kv) {
+        return Err(FerrumError::InvalidShape {
+            message: format!(
+                "warp-coop paged GQA attention requires h_q > 0, h_kv > 0, h_q % h_kv == 0; got h_q={h_q}, h_kv={h_kv}"
+            ),
+        });
+    }
+    if head_dim == 0 || head_dim > 256 || block_size == 0 || num_pool_blocks == 0 {
+        return Err(FerrumError::InvalidShape {
+            message: format!(
+                "warp-coop paged GQA attention requires 0 < head_dim <= 256, block_size > 0, num_pool_blocks > 0; got head_dim={head_dim}, block_size={block_size}, num_pool_blocks={num_pool_blocks}"
+            ),
+        });
+    }
+    let num_seqs = validate_ragged_meta(meta, total_tokens)?;
+    let q_elems = h_q
+        .checked_mul(total_tokens)
+        .and_then(|v| v.checked_mul(head_dim))
+        .ok_or(FerrumError::Overflow {
+            context: "warp-coop paged attn Q elements",
+        })?;
+    let pool_elems = num_pool_blocks
+        .checked_mul(h_kv)
+        .and_then(|v| v.checked_mul(block_size))
+        .and_then(|v| v.checked_mul(head_dim))
+        .ok_or(FerrumError::Overflow {
+            context: "warp-coop paged attn pool elements",
+        })?;
+    if q.len() != q_elems || out.len() != q_elems {
+        return Err(FerrumError::InvalidShape {
+            message: format!(
+                "warp-coop paged attn Q/out mismatch: expected {q_elems}, q={}, out={}",
+                q.len(),
+                out.len()
+            ),
+        });
+    }
+    if k_pool.len() != pool_elems || v_pool.len() != pool_elems {
+        return Err(FerrumError::InvalidShape {
+            message: format!(
+                "warp-coop paged attn pool mismatch: expected {pool_elems}, k_pool={}, v_pool={}",
+                k_pool.len(),
+                v_pool.len()
+            ),
+        });
+    }
+    // Dynamic SMEM: 8 warps * head_dim * sizeof(float); static SMEM: 16 * 4 = 64 bytes.
+    let dyn_smem_bytes =
+        u32::try_from(head_dim * 8 * std::mem::size_of::<f32>()).map_err(|_| {
+            FerrumError::Overflow {
+                context: "warp-coop paged attn dynamic SMEM bytes",
+            }
+        })?;
+    let total_smem = dyn_smem_bytes
+        .checked_add(64)
+        .ok_or(FerrumError::Overflow {
+            context: "warp-coop paged attn total SMEM",
+        })?;
+    if total_smem > ctx.max_shared_memory_per_block() {
+        return Err(FerrumError::InvalidShape {
+            message: format!(
+                "warp-coop paged attn SMEM ({total_smem} B) exceeds device limit ({} B)",
+                ctx.max_shared_memory_per_block()
+            ),
+        });
+    }
+    let grid_x = u32::try_from(total_tokens).map_err(|_| FerrumError::Overflow {
+        context: "warp-coop paged attn grid_x",
+    })?;
+    let grid_y = u32::try_from(h_q).map_err(|_| FerrumError::Overflow {
+        context: "warp-coop paged attn grid_y",
+    })?;
+    if grid_x > ctx.max_grid_dim_x() || grid_y > ctx.max_grid_dim_y() {
+        return Err(FerrumError::InvalidShape {
+            message: format!(
+                "warp-coop paged attn grid ({grid_x}, {grid_y}) exceeds device limits"
+            ),
+        });
+    }
+    Ok((dtype, num_seqs, dyn_smem_bytes, grid_x, grid_y))
 }
 
 fn validate_ragged_meta(meta: &RaggedPagedKvMeta<'_>, total_tokens: usize) -> Result<usize> {

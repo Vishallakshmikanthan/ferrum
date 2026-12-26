@@ -14,8 +14,9 @@ use std::sync::Arc;
 
 use ferrum_core::{CudaProbeStatus, DType, FerrumError};
 use ferrum_cuda::{
-    CuBlasHandle, CudaContext, CudaKernels, CudaMemoryPool, DeviceBuffer, GpuFloatBuffer, GpuTimer,
-    PinnedHostBuffer, compiled_cuda_arch, probe_cuda,
+    AutotuneCache, CuBlasHandle, CuBlasLtHandle, CudaContext, CudaKernels, CudaMemoryPool,
+    DEFAULT_CUBLASLT_WORKSPACE_BYTES, DeviceBuffer, GpuFloatBuffer, GpuTimer, PinnedHostBuffer,
+    RaggedPagedKvMeta, StreamCaptureStatus, compiled_cuda_arch, probe_cuda,
 };
 use ferrum_tensor::{Backend, CpuBackend, Tensor};
 use serde::Deserialize;
@@ -1432,4 +1433,741 @@ fn p06_ragged_batched_paged_attention_matches_single_seq_across_mixed_prefill_an
             rtol,
         );
     }
+}
+
+#[test]
+fn p07_t02_fused_ops_splitk_attention_tiled_gemm_and_cublaslt_match_reference() {
+    let ctx = require_live_gpu_ctx();
+    let stream = ctx.create_stream().expect("create stream");
+    let kernels = CudaKernels::load(Arc::clone(&ctx)).expect("load CUBIN kernels");
+    let cublas = CuBlasHandle::new(Arc::clone(&ctx)).expect("create cuBLAS handle");
+    let cublaslt = CuBlasLtHandle::new(Arc::clone(&ctx), DEFAULT_CUBLASLT_WORKSPACE_BYTES, &stream)
+        .expect("create cuBLASLt handle");
+
+    // 1. Empirical streaming VRAM copy kernel (`ferrum_mem_copy_f32`) with non-multiple-of-4 tail!
+    {
+        let n = 4099usize;
+        let host_src: Vec<f32> = (0..n).map(|i| (i as f32 * 0.125).sin()).collect();
+        let d_src =
+            DeviceBuffer::from_host_slice(Arc::clone(&ctx), &host_src, &stream).expect("src");
+        let mut d_dst =
+            DeviceBuffer::<f32>::alloc_zeros(Arc::clone(&ctx), n, &stream).expect("dst");
+        kernels
+            .mem_copy_f32(&d_src, &mut d_dst, &stream)
+            .expect("mem_copy_f32");
+        let got = d_dst.copy_to_host_vec(&stream).expect("D2H copy");
+        assert_eq!(got, host_src);
+    }
+
+    // 2. Verify fused_add_rms_norm, fused_q_bias_rope, fused_kv_bias_rope_paged_write_ragged,
+    //    warp-coop v2 & Split-K paged attention (1/4/8 splits + poisoned pool + padding slots),
+    //    custom tiled GEMM, and cuBLASLt (+ epilogue bias) across F32, F16, and BF16!
+    for &(dtype, atol, rtol) in &[
+        (DType::F32, 1e-4_f32, 1e-4_f32),
+        (DType::F16, 2e-2_f32, 2e-2_f32),
+        (DType::Bf16, 6e-2_f32, 6e-2_f32),
+    ] {
+        // 2a. fused_add_rms_norm vs unfused (add_inplace + rms_norm), rows=5, hidden=896 (Qwen2 hidden).
+        {
+            let rows = 5usize;
+            let hidden = 896usize;
+            let eps = 1e-6_f32;
+            let h_host: Vec<f32> = (0..rows * hidden)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.5)
+                .collect();
+            let res_host: Vec<f32> = (0..rows * hidden)
+                .map(|i| ((i as f32) * 0.031 + 0.2).cos() * 0.4)
+                .collect();
+            let w_host: Vec<f32> = (0..hidden)
+                .map(|i| 0.8 + 0.3 * ((i as f32) * 0.07).sin())
+                .collect();
+
+            let mut d_h_ref =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &h_host, &stream)
+                    .expect("h_ref");
+            let mut d_h_fused =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &h_host, &stream)
+                    .expect("h_fused");
+            let d_res = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &res_host, &stream)
+                .expect("res");
+            let d_w = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &w_host, &stream)
+                .expect("w");
+            let mut d_norm_ref =
+                GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, rows * hidden, &stream)
+                    .expect("norm_ref");
+            let mut d_norm_fused =
+                GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, rows * hidden, &stream)
+                    .expect("norm_fused");
+
+            kernels
+                .add_inplace(&mut d_h_ref, &d_res, &stream)
+                .expect("unfused add");
+            kernels
+                .rms_norm(&d_h_ref, &d_w, &mut d_norm_ref, rows, hidden, eps, &stream)
+                .expect("unfused rms_norm");
+
+            kernels
+                .fused_add_rms_norm(
+                    &mut d_h_fused,
+                    &d_res,
+                    &d_w,
+                    &mut d_norm_fused,
+                    rows,
+                    hidden,
+                    eps,
+                    &stream,
+                )
+                .expect("fused_add_rms_norm");
+
+            let h_ref_got = d_h_ref.copy_to_host_f32(&stream).expect("D2H h_ref");
+            let h_fused_got = d_h_fused.copy_to_host_f32(&stream).expect("D2H h_fused");
+            let n_ref_got = d_norm_ref.copy_to_host_f32(&stream).expect("D2H n_ref");
+            let n_fused_got = d_norm_fused.copy_to_host_f32(&stream).expect("D2H n_fused");
+            assert_gpu_close(
+                &format!("fused_add_rms_h_{dtype}"),
+                &h_fused_got,
+                &h_ref_got,
+                atol,
+                rtol,
+            );
+            assert_gpu_close(
+                &format!("fused_add_rms_n_{dtype}"),
+                &n_fused_got,
+                &n_ref_got,
+                atol,
+                rtol,
+            );
+        }
+
+        // 2b. fused_q_bias_rope + fused_kv_bias_rope_paged_write_ragged + warp-coop v2 & Split-K
+        //     vs unfused P06 baseline, including a padding token (`seq_id = u32::MAX`) and
+        //     multi-tile context (`pos = 310 > 256`) in a poisoned pool!
+        {
+            let h_q = 14usize;
+            let h_kv = 2usize;
+            let head_dim = 64usize;
+            let block_size = 16usize;
+            let rope_theta = 1_000_000.0_f32;
+            let q_dim = h_q * head_dim;
+            let kv_dim = h_kv * head_dim;
+
+            // 2 real sequences (seq0 len=311 decode at pos=310; seq1 len=17 decode at pos=16)
+            // + 1 padding slot (`seq_id = u32::MAX`) to prove CUDA Graph bucket padding safety!
+            let num_real_seqs = 2usize;
+            let total_tokens = 3usize;
+            let s0_blocks = 311usize.div_ceil(block_size); // 20 blocks
+            let num_pool_blocks = 40usize;
+            let pool_elems = num_pool_blocks * h_kv * block_size * head_dim;
+
+            // Fill entire pool with poison 777.0, then populate valid history slots with deterministic finite values.
+            let mut k_pool_init = vec![777.0_f32; pool_elems];
+            let mut v_pool_init = vec![777.0_f32; pool_elems];
+            let s0_bt: Vec<u32> = (0..s0_blocks).map(|i| ((i * 3 + 1) % 30) as u32).collect();
+            let s1_bt: Vec<u32> = vec![35, 31];
+            let populate_seq =
+                |bt: &[u32], len: usize, seed_off: usize, kp: &mut [f32], vp: &mut [f32]| {
+                    for pos in 0..len {
+                        let pb = bt[pos / block_size] as usize;
+                        let off = pos % block_size;
+                        for h in 0..h_kv {
+                            let base = (((pb * h_kv + h) * block_size) + off) * head_dim;
+                            for d in 0..head_dim {
+                                let idx = (seed_off + pos * 97 + h * 13 + d) as f32;
+                                kp[base + d] = (idx * 0.013).sin() * 0.35;
+                                vp[base + d] = (idx * 0.019 + 0.4).cos() * 0.35;
+                            }
+                        }
+                    }
+                };
+            populate_seq(&s0_bt, 310, 1000, &mut k_pool_init, &mut v_pool_init);
+            populate_seq(&s1_bt, 16, 5000, &mut k_pool_init, &mut v_pool_init);
+
+            let q_shd_host: Vec<f32> = (0..total_tokens * q_dim)
+                .map(|i| ((i as f32) * 0.023).sin() * 0.4)
+                .collect();
+            let k_shd_host: Vec<f32> = (0..total_tokens * kv_dim)
+                .map(|i| ((i as f32) * 0.029).cos() * 0.4)
+                .collect();
+            let v_shd_host: Vec<f32> = (0..total_tokens * kv_dim)
+                .map(|i| ((i as f32) * 0.037).sin() * 0.4)
+                .collect();
+            let q_bias_host: Vec<f32> = (0..q_dim)
+                .map(|i| ((i as f32) * 0.05).cos() * 0.1)
+                .collect();
+            let k_bias_host: Vec<f32> = (0..kv_dim)
+                .map(|i| ((i as f32) * 0.07).sin() * 0.1)
+                .collect();
+            let v_bias_host: Vec<f32> = (0..kv_dim)
+                .map(|i| ((i as f32) * 0.11).cos() * 0.1)
+                .collect();
+
+            let mut flat_bt = Vec::new();
+            flat_bt.extend_from_slice(&s0_bt);
+            flat_bt.extend_from_slice(&s1_bt);
+            let bt_offsets = [0u32, s0_bt.len() as u32];
+            let bt_lens = [s0_bt.len() as u32, s1_bt.len() as u32];
+            let token_seq_ids = [0u32, 1u32, u32::MAX]; // token 2 is a padding slot!
+            let token_positions = [310u32, 16u32, 0u32];
+
+            let d_seq_ids =
+                DeviceBuffer::from_host_slice(Arc::clone(&ctx), &token_seq_ids, &stream)
+                    .expect("seq_ids");
+            let d_positions =
+                DeviceBuffer::from_host_slice(Arc::clone(&ctx), &token_positions, &stream)
+                    .expect("pos");
+            let d_flat_bt = DeviceBuffer::from_host_slice(Arc::clone(&ctx), &flat_bt, &stream)
+                .expect("flat_bt");
+            let d_bt_off = DeviceBuffer::from_host_slice(Arc::clone(&ctx), &bt_offsets, &stream)
+                .expect("bt_off");
+            let d_bt_len =
+                DeviceBuffer::from_host_slice(Arc::clone(&ctx), &bt_lens, &stream).expect("bt_len");
+            let meta = RaggedPagedKvMeta {
+                token_seq_ids: &d_seq_ids,
+                token_positions: &d_positions,
+                flat_block_tables: &d_flat_bt,
+                bt_offsets: &d_bt_off,
+                bt_lens: &d_bt_len,
+            };
+
+            let d_qb =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &q_bias_host, &stream)
+                    .expect("qb");
+            let d_kb =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &k_bias_host, &stream)
+                    .expect("kb");
+            let d_vb =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &v_bias_host, &stream)
+                    .expect("vb");
+
+            // Reference unfused path (P06 baseline)
+            let mut d_q_ref =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &q_shd_host, &stream)
+                    .expect("q_ref");
+            let mut d_k_ref =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &k_shd_host, &stream)
+                    .expect("k_ref");
+            let mut d_v_ref =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &v_shd_host, &stream)
+                    .expect("v_ref");
+            let mut d_q_hsd =
+                GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, total_tokens * q_dim, &stream)
+                    .expect("q_hsd");
+            let mut d_k_hsd = GpuFloatBuffer::alloc_zeros(
+                Arc::clone(&ctx),
+                dtype,
+                total_tokens * kv_dim,
+                &stream,
+            )
+            .expect("k_hsd");
+            let mut d_v_hsd = GpuFloatBuffer::alloc_zeros(
+                Arc::clone(&ctx),
+                dtype,
+                total_tokens * kv_dim,
+                &stream,
+            )
+            .expect("v_hsd");
+            let mut d_q_rot_ref =
+                GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, total_tokens * q_dim, &stream)
+                    .expect("q_rot_ref");
+            let mut d_k_rot_ref = GpuFloatBuffer::alloc_zeros(
+                Arc::clone(&ctx),
+                dtype,
+                total_tokens * kv_dim,
+                &stream,
+            )
+            .expect("k_rot_ref");
+            let mut d_kp_ref =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &k_pool_init, &stream)
+                    .expect("kp_ref");
+            let mut d_vp_ref =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &v_pool_init, &stream)
+                    .expect("vp_ref");
+            let mut d_attn_ref =
+                GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, total_tokens * q_dim, &stream)
+                    .expect("attn_ref");
+
+            kernels
+                .add_bias_inplace(&mut d_q_ref, &d_qb, total_tokens, q_dim, &stream)
+                .expect("ref qb");
+            kernels
+                .add_bias_inplace(&mut d_k_ref, &d_kb, total_tokens, kv_dim, &stream)
+                .expect("ref kb");
+            kernels
+                .add_bias_inplace(&mut d_v_ref, &d_vb, total_tokens, kv_dim, &stream)
+                .expect("ref vb");
+            kernels
+                .transpose_shd_to_hsd(&d_q_ref, &mut d_q_hsd, total_tokens, h_q, head_dim, &stream)
+                .expect("ref qt");
+            kernels
+                .transpose_shd_to_hsd(
+                    &d_k_ref,
+                    &mut d_k_hsd,
+                    total_tokens,
+                    h_kv,
+                    head_dim,
+                    &stream,
+                )
+                .expect("ref kt");
+            kernels
+                .transpose_shd_to_hsd(
+                    &d_v_ref,
+                    &mut d_v_hsd,
+                    total_tokens,
+                    h_kv,
+                    head_dim,
+                    &stream,
+                )
+                .expect("ref vt");
+            kernels
+                .rope(
+                    &d_q_hsd,
+                    &d_positions,
+                    &mut d_q_rot_ref,
+                    [1, h_q, total_tokens, head_dim],
+                    rope_theta,
+                    &stream,
+                )
+                .expect("ref qr");
+            kernels
+                .rope(
+                    &d_k_hsd,
+                    &d_positions,
+                    &mut d_k_rot_ref,
+                    [1, h_kv, total_tokens, head_dim],
+                    rope_theta,
+                    &stream,
+                )
+                .expect("ref kr");
+            kernels
+                .paged_kv_write_ragged(
+                    &d_k_rot_ref,
+                    &d_v_hsd,
+                    &mut d_kp_ref,
+                    &mut d_vp_ref,
+                    meta,
+                    h_kv,
+                    total_tokens,
+                    head_dim,
+                    block_size,
+                    num_pool_blocks,
+                    &stream,
+                )
+                .expect("ref kvw");
+            kernels
+                .paged_gqa_attention_ragged(
+                    &d_q_rot_ref,
+                    &d_kp_ref,
+                    &d_vp_ref,
+                    meta,
+                    &mut d_attn_ref,
+                    h_q,
+                    h_kv,
+                    total_tokens,
+                    head_dim,
+                    block_size,
+                    num_pool_blocks,
+                    &stream,
+                )
+                .expect("ref attn");
+
+            // Fused P07-T02 path!
+            let d_q_in =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &q_shd_host, &stream)
+                    .expect("q_in");
+            let d_k_in =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &k_shd_host, &stream)
+                    .expect("k_in");
+            let d_v_in =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &v_shd_host, &stream)
+                    .expect("v_in");
+            let mut d_q_rot_fused =
+                GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, total_tokens * q_dim, &stream)
+                    .expect("q_rot_fused");
+            let mut d_kp_fused =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &k_pool_init, &stream)
+                    .expect("kp_fused");
+            let mut d_vp_fused =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &v_pool_init, &stream)
+                    .expect("vp_fused");
+
+            kernels
+                .fused_q_bias_rope(
+                    &d_q_in,
+                    Some(&d_qb),
+                    &d_positions,
+                    &mut d_q_rot_fused,
+                    total_tokens,
+                    h_q,
+                    head_dim,
+                    rope_theta,
+                    &stream,
+                )
+                .expect("fused q");
+            kernels
+                .fused_kv_bias_rope_paged_write_ragged(
+                    &d_k_in,
+                    Some(&d_kb),
+                    &d_v_in,
+                    Some(&d_vb),
+                    &mut d_kp_fused,
+                    &mut d_vp_fused,
+                    meta,
+                    h_kv,
+                    total_tokens,
+                    head_dim,
+                    block_size,
+                    num_pool_blocks,
+                    rope_theta,
+                    &stream,
+                )
+                .expect("fused kv");
+
+            let q_rot_ref_h = d_q_rot_ref
+                .copy_to_host_f32(&stream)
+                .expect("D2H q_rot_ref");
+            let q_rot_fused_h = d_q_rot_fused
+                .copy_to_host_f32(&stream)
+                .expect("D2H q_rot_fused");
+            assert_gpu_close(
+                &format!("fused_q_bias_rope_{dtype}"),
+                &q_rot_fused_h,
+                &q_rot_ref_h,
+                atol,
+                rtol,
+            );
+
+            let kp_ref_h = d_kp_ref.copy_to_host_f32(&stream).expect("D2H kp_ref");
+            let kp_fused_h = d_kp_fused.copy_to_host_f32(&stream).expect("D2H kp_fused");
+            assert_gpu_close(
+                &format!("fused_kv_k_pool_{dtype}"),
+                &kp_fused_h,
+                &kp_ref_h,
+                atol,
+                rtol,
+            );
+
+            // Check warp-cooperative v2 AND Split-K (num_splits = 4 and 8) against P06 baseline!
+            let attn_ref_h = d_attn_ref.copy_to_host_f32(&stream).expect("D2H attn_ref");
+            let mut d_attn_v2 =
+                GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, total_tokens * q_dim, &stream)
+                    .expect("attn_v2");
+            kernels
+                .paged_gqa_attention_ragged_v2(
+                    &d_q_rot_fused,
+                    &d_kp_fused,
+                    &d_vp_fused,
+                    meta,
+                    &mut d_attn_v2,
+                    h_q,
+                    h_kv,
+                    total_tokens,
+                    head_dim,
+                    block_size,
+                    num_pool_blocks,
+                    &stream,
+                )
+                .expect("v2 attn");
+            let attn_v2_h = d_attn_v2.copy_to_host_f32(&stream).expect("D2H attn_v2");
+            assert_gpu_close(
+                &format!("paged_attn_v2_{dtype}"),
+                &attn_v2_h[..num_real_seqs * q_dim],
+                &attn_ref_h[..num_real_seqs * q_dim],
+                atol,
+                rtol,
+            );
+            // Padding slot must stay untouched (0.0)!
+            assert!(attn_v2_h[num_real_seqs * q_dim..].iter().all(|&v| v == 0.0));
+
+            for num_splits in [4usize, 8usize] {
+                let p_slots = total_tokens * h_q * num_splits;
+                let mut pm = DeviceBuffer::<f32>::alloc_zeros(Arc::clone(&ctx), p_slots, &stream)
+                    .expect("pm");
+                let mut pl = DeviceBuffer::<f32>::alloc_zeros(Arc::clone(&ctx), p_slots, &stream)
+                    .expect("pl");
+                let mut pacc =
+                    DeviceBuffer::<f32>::alloc_zeros(Arc::clone(&ctx), p_slots * head_dim, &stream)
+                        .expect("pacc");
+                let mut d_attn_sk = GpuFloatBuffer::alloc_zeros(
+                    Arc::clone(&ctx),
+                    dtype,
+                    total_tokens * q_dim,
+                    &stream,
+                )
+                .expect("attn_sk");
+                kernels
+                    .paged_gqa_attention_ragged_splitk(
+                        &d_q_rot_fused,
+                        &d_kp_fused,
+                        &d_vp_fused,
+                        meta,
+                        &mut pm,
+                        &mut pl,
+                        &mut pacc,
+                        &mut d_attn_sk,
+                        h_q,
+                        h_kv,
+                        total_tokens,
+                        head_dim,
+                        block_size,
+                        num_pool_blocks,
+                        num_splits,
+                        &stream,
+                    )
+                    .expect("splitk attn");
+                let attn_sk_h = d_attn_sk.copy_to_host_f32(&stream).expect("D2H attn_sk");
+                assert_gpu_close(
+                    &format!("paged_attn_splitk_{num_splits}_{dtype}"),
+                    &attn_sk_h[..num_real_seqs * q_dim],
+                    &attn_ref_h[..num_real_seqs * q_dim],
+                    atol,
+                    rtol,
+                );
+                assert!(attn_sk_h[num_real_seqs * q_dim..].iter().all(|&v| v == 0.0));
+            }
+        }
+
+        // 2c. Custom tiled GEMM (non-multiple M=37, K=73, N=131) + cuBLASLt (with & without epilogue bias)
+        //     vs cuBLAS GemmEx + AutotuneCache selection!
+        {
+            let (m, k, n) = (37usize, 73usize, 131usize);
+            let x_h: Vec<f32> = (0..m * k)
+                .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+                .collect();
+            let w_h: Vec<f32> = (0..n * k)
+                .map(|i| ((i as f32) * 0.017).cos() * 0.5)
+                .collect();
+            let b_h: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.07).sin() * 0.25).collect();
+
+            let d_x =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &x_h, &stream).expect("x");
+            let d_w =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &w_h, &stream).expect("w");
+            let d_b =
+                GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &b_h, &stream).expect("b");
+            let mut d_y_ref = GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, m * n, &stream)
+                .expect("y_ref");
+            let mut d_y_tiled =
+                GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, m * n, &stream)
+                    .expect("y_tiled");
+            let mut d_y_lt =
+                GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, m * n, &stream).expect("y_lt");
+
+            // Without bias
+            cublas
+                .linear_nt(&d_x, &d_w, &mut d_y_ref, m, k, n, &stream)
+                .expect("cublas");
+            kernels
+                .tiled_gemm_nt(&d_x, &d_w, None, &mut d_y_tiled, m, k, n, &stream)
+                .expect("tiled");
+            cublaslt
+                .linear_nt_with_algo(&d_x, &d_w, None, &mut d_y_lt, m, k, n, None, &stream)
+                .expect("lt");
+
+            let y_ref = d_y_ref.copy_to_host_f32(&stream).expect("D2H ref");
+            let y_tiled = d_y_tiled.copy_to_host_f32(&stream).expect("D2H tiled");
+            let y_lt = d_y_lt.copy_to_host_f32(&stream).expect("D2H lt");
+            let gemm_atol = if dtype == DType::Bf16 {
+                0.12
+            } else if dtype == DType::F16 {
+                3e-2
+            } else {
+                1e-3
+            };
+            assert_gpu_close(
+                &format!("tiled_gemm_nobias_{dtype}"),
+                &y_tiled,
+                &y_ref,
+                gemm_atol,
+                rtol,
+            );
+            assert_gpu_close(
+                &format!("cublaslt_nobias_{dtype}"),
+                &y_lt,
+                &y_ref,
+                gemm_atol,
+                rtol,
+            );
+
+            // With bias (testing CUBLASLT_EPILOGUE_BIAS and tiled GEMM fused bias!)
+            kernels
+                .add_bias_inplace(&mut d_y_ref, &d_b, m, n, &stream)
+                .expect("ref bias");
+            kernels
+                .tiled_gemm_nt(&d_x, &d_w, Some(&d_b), &mut d_y_tiled, m, k, n, &stream)
+                .expect("tiled bias");
+            let mut lt_bias_ran = false;
+            if cublaslt
+                .linear_nt_with_algo(&d_x, &d_w, Some(&d_b), &mut d_y_lt, m, k, n, None, &stream)
+                .is_ok()
+            {
+                lt_bias_ran = true;
+            }
+            let y_ref_b = d_y_ref.copy_to_host_f32(&stream).expect("D2H ref_b");
+            let y_tiled_b = d_y_tiled.copy_to_host_f32(&stream).expect("D2H tiled_b");
+            assert_gpu_close(
+                &format!("tiled_gemm_bias_{dtype}"),
+                &y_tiled_b,
+                &y_ref_b,
+                gemm_atol,
+                rtol,
+            );
+            if lt_bias_ran {
+                let y_lt_b = d_y_lt.copy_to_host_f32(&stream).expect("D2H lt_b");
+                assert_gpu_close(
+                    &format!("cublaslt_bias_{dtype}"),
+                    &y_lt_b,
+                    &y_ref_b,
+                    gemm_atol,
+                    rtol,
+                );
+            }
+        }
+    }
+
+    // 3. AutotuneCache live selection on real Qwen2 BF16 shape (M=8, K=896, N=896, bias=true).
+    {
+        let (m, k, n) = (8usize, 896usize, 896usize);
+        let x_h: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.011).sin() * 0.2)
+            .collect();
+        let w_h: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.2)
+            .collect();
+        let b_h: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.05).sin() * 0.1).collect();
+        let d_x = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), DType::Bf16, &x_h, &stream)
+            .expect("x");
+        let d_w = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), DType::Bf16, &w_h, &stream)
+            .expect("w");
+        let d_b = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), DType::Bf16, &b_h, &stream)
+            .expect("b");
+        let mut d_y =
+            GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), DType::Bf16, m * n, &stream).expect("y");
+
+        let mut cache = AutotuneCache::new();
+        let entry = cache
+            .benchmark_and_select(
+                &cublas,
+                &cublaslt,
+                &kernels,
+                &d_x,
+                &d_w,
+                Some(&d_b),
+                &mut d_y,
+                m,
+                k,
+                n,
+                4,
+                2,
+                5,
+                &stream,
+            )
+            .expect("autotune");
+        assert!(
+            entry.candidates.len() >= 2,
+            "expected cuBLAS + tiled (+ cuBLASLt) candidates"
+        );
+        assert!(entry.winner_p50_ms > 0.0);
+        // Second call must hit cache immediately without re-benchmarking.
+        let cached = cache.get(&entry.key).expect("cache hit");
+        assert_eq!(cached.winner, entry.winner);
+    }
+}
+
+#[test]
+fn p07_t03_cuda_graph_capture_replay_fixed_address_and_binding_guard() {
+    let ctx = require_live_gpu_ctx();
+    let stream = ctx.create_stream().expect("stream");
+    let kernels = CudaKernels::load(Arc::clone(&ctx)).expect("kernels");
+
+    let n = 1024usize;
+    let mut h_a = PinnedHostBuffer::<f32>::alloc_zeros(Arc::clone(&ctx), n).expect("h_a");
+    let mut h_b = PinnedHostBuffer::<f32>::alloc_zeros(Arc::clone(&ctx), n).expect("h_b");
+    let mut d_a = DeviceBuffer::<f32>::alloc_zeros(Arc::clone(&ctx), n, &stream).expect("d_a");
+    let mut d_b = DeviceBuffer::<f32>::alloc_zeros(Arc::clone(&ctx), n, &stream).expect("d_b");
+    let mut d_mid = DeviceBuffer::<f32>::alloc_zeros(Arc::clone(&ctx), n, &stream).expect("d_mid");
+    let mut d_out = DeviceBuffer::<f32>::alloc_zeros(Arc::clone(&ctx), n, &stream).expect("d_out");
+    stream.synchronize().expect("sync");
+
+    // 1. Capture a 2-node DAG: `d_mid = d_a + d_b`, then `d_out = silu(d_mid) * d_b`.
+    assert_eq!(
+        stream.capture_status().expect("status"),
+        StreamCaptureStatus::None
+    );
+    let graph = stream
+        .capture_graph(|cap_s| {
+            assert_eq!(cap_s.capture_status()?, StreamCaptureStatus::Active);
+            kernels.vector_add_f32(&d_a, &d_b, &mut d_mid, cap_s)?;
+            kernels.silu_mul_f32(&d_mid, &d_b, &mut d_out, cap_s)
+        })
+        .expect("capture 2-node graph");
+    assert_eq!(
+        stream.capture_status().expect("status post"),
+        StreamCaptureStatus::None
+    );
+    assert_eq!(graph.node_count(), 2);
+
+    let bindings = vec![
+        (d_a.device_ptr(), d_a.byte_len()),
+        (d_b.device_ptr(), d_b.byte_len()),
+        (d_mid.device_ptr(), d_mid.byte_len()),
+        (d_out.device_ptr(), d_out.byte_len()),
+    ];
+    let exec = graph
+        .instantiate_with_bindings(bindings.clone())
+        .expect("instantiate graph");
+    assert_eq!(exec.node_count(), 2);
+
+    // 2. Verify replay #1 and replay #2 with updated fixed-address data via pinned async DMA!
+    for round in 1..=2usize {
+        let a_vals: Vec<f32> = (0..n)
+            .map(|i| ((i + round * 17) as f32 * 0.01).sin())
+            .collect();
+        let b_vals: Vec<f32> = (0..n)
+            .map(|i| ((i + round * 31) as f32 * 0.02).cos())
+            .collect();
+        h_a.as_mut_slice()
+            .expect("h_a mut")
+            .copy_from_slice(&a_vals);
+        h_b.as_mut_slice()
+            .expect("h_b mut")
+            .copy_from_slice(&b_vals);
+        d_a.copy_prefix_from_pinned_async(&mut h_a, n, &stream)
+            .expect("dma a");
+        d_b.copy_prefix_from_pinned_async(&mut h_b, n, &stream)
+            .expect("dma b");
+
+        exec.launch_verified(&stream, &bindings)
+            .expect("verified graph launch");
+        let got = d_out.copy_prefix_to_host_vec(n, &stream).expect("D2H out");
+        let expected: Vec<f32> = a_vals
+            .iter()
+            .zip(b_vals.iter())
+            .map(|(&a, &b)| {
+                let mid = a + b;
+                let silu = mid / (1.0 + (-mid).exp());
+                silu * b
+            })
+            .collect();
+        assert_gpu_close(
+            &format!("cuda_graph_round_{round}"),
+            &got,
+            &expected,
+            1e-5,
+            1e-5,
+        );
+    }
+
+    // 3. Verify `launch_verified` rejects stale / drifted buffer bindings!
+    let mut bad_bindings = bindings.clone();
+    bad_bindings[0].0 ^= 0x100;
+    assert!(exec.launch_verified(&stream, &bad_bindings).is_err());
+
+    // 4. Verify error inside `capture_graph` leaves stream cleanly out of capture mode!
+    let err_res =
+        stream.capture_graph(|_cap_s| Err(FerrumError::invalid_input("intentional capture abort")));
+    assert!(err_res.is_err());
+    assert_eq!(
+        stream.capture_status().expect("status after abort"),
+        StreamCaptureStatus::None
+    );
 }

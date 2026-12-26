@@ -20,8 +20,8 @@ cuda = ["dep:half", "dep:libloading"]
 ferrum-core.workspace = true
 half = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 ferrum-tensor = { path = "../ferrum-tensor" }
-serde.workspace = true
-serde_json.workspace = true

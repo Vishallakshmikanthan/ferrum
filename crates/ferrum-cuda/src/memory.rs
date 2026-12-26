@@ -104,6 +104,40 @@ impl<T: Copy> DeviceBuffer<T> {
         })
     }
 
+    /// Copies the first `count` elements from GPU VRAM back into a newly allocated host `Vec<T>`.
+    ///
+    /// Synchronizes `stream` before returning so every copied element is complete.
+    pub fn copy_prefix_to_host_vec(&self, count: usize, stream: &CudaStream) -> Result<Vec<T>>
+    where
+        T: Default,
+    {
+        if count > self.len {
+            return Err(FerrumError::OutOfBounds {
+                message: format!(
+                    "copy_prefix_to_host_vec count ({count}) exceeds device buffer len ({})",
+                    self.len
+                ),
+            });
+        }
+        let mut out = vec![T::default(); count];
+        let copy_bytes = checked_element_bytes::<T>(count)?;
+        if copy_bytes > 0 {
+            self.ctx.make_current()?;
+            // SAFETY: `out` has `copy_bytes` writable host bytes and `self.ptr` has at least
+            // `copy_bytes <= self.byte_len` readable device bytes; we sync `stream` immediately.
+            unsafe {
+                self.ctx.api().memcpy_dtoh_async(
+                    out.as_mut_ptr().cast(),
+                    self.ptr,
+                    copy_bytes,
+                    stream.raw(),
+                )?;
+            }
+            stream.synchronize()?;
+        }
+        Ok(out)
+    }
+
     /// Copies all elements from GPU VRAM back into a newly allocated host `Vec<T>`.
     ///
     /// Synchronizes `stream` before returning so every element is completely written.
@@ -111,23 +145,52 @@ impl<T: Copy> DeviceBuffer<T> {
     where
         T: Default,
     {
-        let mut out = vec![T::default(); self.len];
-        if self.byte_len > 0 {
-            self.ctx.make_current()?;
-            // SAFETY: `out` has `self.byte_len` writable host bytes and `self.ptr` has
-            // `self.byte_len` readable device bytes. We synchronize `stream` immediately
-            // below before returning `out`.
-            unsafe {
-                self.ctx.api().memcpy_dtoh_async(
-                    out.as_mut_ptr().cast(),
-                    self.ptr,
-                    self.byte_len,
-                    stream.raw(),
-                )?;
-            }
-            stream.synchronize()?;
+        self.copy_prefix_to_host_vec(self.len, stream)
+    }
+
+    /// Enqueues a true asynchronous H2D DMA transfer of `count` elements (`0..count`) from a
+    /// [`PinnedHostBuffer`] into the prefix of this fixed-address device buffer.
+    ///
+    /// Performs **zero allocations** and **zero host stream synchronization** (recording a
+    /// completion fence on `src` so host writes wait cleanly before overwriting `src`).
+    pub fn copy_prefix_from_pinned_async(
+        &mut self,
+        src: &mut PinnedHostBuffer<T>,
+        count: usize,
+        stream: &CudaStream,
+    ) -> Result<()>
+    where
+        T: Default,
+    {
+        if count > self.len || count > src.len() {
+            return Err(FerrumError::OutOfBounds {
+                message: format!(
+                    "copy_prefix_from_pinned_async count ({count}) exceeds device ({}) or pinned ({}) len",
+                    self.len,
+                    src.len()
+                ),
+            });
         }
-        Ok(out)
+        let copy_bytes = checked_element_bytes::<T>(count)?;
+        if copy_bytes == 0 {
+            return Ok(());
+        }
+        self.ctx.make_current()?;
+        // SAFETY: `self.ptr` has >= `copy_bytes` writable VRAM bytes, `src.raw_ptr()` is
+        // page-locked host memory with >= `copy_bytes` initialized bytes, and we record a
+        // completion fence event on `src` right below guarding future host writes and `Drop`.
+        unsafe {
+            self.ctx.api().memcpy_htod_async(
+                self.ptr,
+                src.raw_ptr().cast_const(),
+                copy_bytes,
+                stream.raw(),
+            )?;
+        }
+        let fence = self.ctx.create_event(false)?;
+        fence.record(stream)?;
+        src.set_in_flight_fence(fence);
+        Ok(())
     }
 
     /// Enqueues a true asynchronous H2D DMA transfer from a [`PinnedHostBuffer`].
@@ -818,25 +881,30 @@ impl GpuFloatBuffer {
         )?))
     }
 
-    /// Downloads GPU elements to host RAM and converts to `Vec<f32>`.
-    pub fn copy_to_host_f32(&self, stream: &CudaStream) -> Result<Vec<f32>> {
+    /// Downloads the first `count` GPU elements to host RAM and converts to `Vec<f32>`.
+    pub fn copy_prefix_to_host_f32(&self, count: usize, stream: &CudaStream) -> Result<Vec<f32>> {
         match self {
-            Self::F32(buf) => buf.copy_to_host_vec(stream),
+            Self::F32(buf) => buf.copy_prefix_to_host_vec(count, stream),
             Self::F16(buf) => {
-                let bits = buf.copy_to_host_vec(stream)?;
+                let bits = buf.copy_prefix_to_host_vec(count, stream)?;
                 Ok(bits
                     .into_iter()
                     .map(|b| f16::from_bits(b).to_f32())
                     .collect())
             }
             Self::Bf16(buf) => {
-                let bits = buf.copy_to_host_vec(stream)?;
+                let bits = buf.copy_prefix_to_host_vec(count, stream)?;
                 Ok(bits
                     .into_iter()
                     .map(|b| bf16::from_bits(b).to_f32())
                     .collect())
             }
         }
+    }
+
+    /// Downloads GPU elements to host RAM and converts to `Vec<f32>`.
+    pub fn copy_to_host_f32(&self, stream: &CudaStream) -> Result<Vec<f32>> {
+        self.copy_prefix_to_host_f32(self.len(), stream)
     }
 
     /// Returns the floating-point [`DType`] stored in this buffer.

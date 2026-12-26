@@ -38,6 +38,15 @@ pub type CuModule = *mut c_void;
 /// Opaque `CUfunction` pointer handle.
 pub type CuFunction = *mut c_void;
 
+/// Opaque `CUgraph` pointer handle.
+pub type CuGraph = *mut c_void;
+
+/// Opaque `CUgraphExec` pointer handle.
+pub type CuGraphExec = *mut c_void;
+
+/// Opaque `CUgraphNode` pointer handle.
+pub type CuGraphNode = *mut c_void;
+
 /// `CUDA_SUCCESS` from `cuda.h` line 2749.
 pub const CUDA_SUCCESS: CuResult = 0;
 
@@ -46,6 +55,16 @@ pub const CUDA_ERROR_NOT_READY: CuResult = 600;
 
 /// `CU_STREAM_NON_BLOCKING` from `cuda.h` line 446.
 pub const CU_STREAM_NON_BLOCKING: c_uint = 0x1;
+
+/// `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` from `cuda.h` (capture does not restrict other threads).
+pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_uint = 1;
+
+/// `CU_STREAM_CAPTURE_STATUS_NONE` from `cuda.h`.
+pub const CU_STREAM_CAPTURE_STATUS_NONE: c_int = 0;
+/// `CU_STREAM_CAPTURE_STATUS_ACTIVE` from `cuda.h`.
+pub const CU_STREAM_CAPTURE_STATUS_ACTIVE: c_int = 1;
+/// `CU_STREAM_CAPTURE_STATUS_INVALIDATED` from `cuda.h`.
+pub const CU_STREAM_CAPTURE_STATUS_INVALIDATED: c_int = 2;
 
 /// `CU_EVENT_DEFAULT` from `cuda.h` line 473 (enables timing).
 pub const CU_EVENT_DEFAULT: c_uint = 0x0;
@@ -180,6 +199,28 @@ type CuLaunchKernelFn = unsafe extern "system" fn(
     extra: *mut *mut c_void,
 ) -> CuResult;
 
+// CUDA Graphs & Stream Capture (verified against CUDA 13.5 `cuda.h`)
+type CuStreamBeginCaptureV2Fn =
+    unsafe extern "system" fn(h_stream: CuStream, mode: c_uint) -> CuResult;
+type CuStreamEndCaptureFn =
+    unsafe extern "system" fn(h_stream: CuStream, ph_graph: *mut CuGraph) -> CuResult;
+type CuStreamIsCapturingFn =
+    unsafe extern "system" fn(h_stream: CuStream, capture_status: *mut c_int) -> CuResult;
+type CuGraphGetNodesFn = unsafe extern "system" fn(
+    h_graph: CuGraph,
+    nodes: *mut CuGraphNode,
+    num_nodes: *mut usize,
+) -> CuResult;
+type CuGraphInstantiateWithFlagsFn = unsafe extern "system" fn(
+    ph_graph_exec: *mut CuGraphExec,
+    h_graph: CuGraph,
+    flags: u64,
+) -> CuResult;
+type CuGraphLaunchFn =
+    unsafe extern "system" fn(h_graph_exec: CuGraphExec, h_stream: CuStream) -> CuResult;
+type CuGraphExecDestroyFn = unsafe extern "system" fn(h_graph_exec: CuGraphExec) -> CuResult;
+type CuGraphDestroyFn = unsafe extern "system" fn(h_graph: CuGraph) -> CuResult;
+
 /// Owning wrapper around the dynamically loaded NVIDIA CUDA Driver API library.
 ///
 /// Field drop order invariant: `_lib` is declared LAST so the shared library
@@ -225,6 +266,15 @@ pub struct CudaDriverApi {
     cu_module_unload: CuModuleUnloadFn,
     cu_module_get_function: CuModuleGetFunctionFn,
     cu_launch_kernel: CuLaunchKernelFn,
+
+    cu_stream_begin_capture_v2: CuStreamBeginCaptureV2Fn,
+    cu_stream_end_capture: CuStreamEndCaptureFn,
+    cu_stream_is_capturing: CuStreamIsCapturingFn,
+    cu_graph_get_nodes: CuGraphGetNodesFn,
+    cu_graph_instantiate_with_flags: CuGraphInstantiateWithFlagsFn,
+    cu_graph_launch: CuGraphLaunchFn,
+    cu_graph_exec_destroy: CuGraphExecDestroyFn,
+    cu_graph_destroy: CuGraphDestroyFn,
 
     _lib: Library,
 }
@@ -321,6 +371,15 @@ impl CudaDriverApi {
             cu_module_get_function: load_symbol(&lib, b"cuModuleGetFunction\0")?,
             cu_launch_kernel: load_symbol(&lib, b"cuLaunchKernel\0")?,
 
+            cu_stream_begin_capture_v2: load_symbol(&lib, b"cuStreamBeginCapture_v2\0")?,
+            cu_stream_end_capture: load_symbol(&lib, b"cuStreamEndCapture\0")?,
+            cu_stream_is_capturing: load_symbol(&lib, b"cuStreamIsCapturing\0")?,
+            cu_graph_get_nodes: load_symbol(&lib, b"cuGraphGetNodes\0")?,
+            cu_graph_instantiate_with_flags: load_symbol(&lib, b"cuGraphInstantiateWithFlags\0")?,
+            cu_graph_launch: load_symbol(&lib, b"cuGraphLaunch\0")?,
+            cu_graph_exec_destroy: load_symbol(&lib, b"cuGraphExecDestroy\0")?,
+            cu_graph_destroy: load_symbol(&lib, b"cuGraphDestroy\0")?,
+
             _lib: lib,
         })
     }
@@ -413,6 +472,7 @@ impl CudaDriverApi {
 
     /// Retains the device primary context (`cuDevicePrimaryCtxRetain`).
     pub fn primary_ctx_retain(&self, dev: CuDevice) -> Result<CuContext> {
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         let mut ctx: CuContext = ptr::null_mut();
         // SAFETY: `self.cu_device_primary_ctx_retain` is valid while `self._lib` is alive,
         // and `&mut ctx` is a valid writable output pointer for `CUcontext`.
@@ -423,6 +483,7 @@ impl CudaDriverApi {
 
     /// Releases the device primary context (`cuDevicePrimaryCtxRelease_v2`).
     pub fn primary_ctx_release(&self, dev: CuDevice) -> Result<()> {
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         // SAFETY: `self.cu_device_primary_ctx_release_v2` is valid while `self._lib` is alive.
         // Caller guarantees this matches a prior successful `primary_ctx_retain(dev)`.
         let code = unsafe { (self.cu_device_primary_ctx_release_v2)(dev) };
@@ -441,6 +502,7 @@ impl CudaDriverApi {
 
     /// Synchronizes all work on the current CUDA context (`cuCtxSynchronize`).
     pub fn ctx_synchronize(&self) -> Result<()> {
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         // SAFETY: `self.cu_ctx_synchronize` is valid while `self._lib` is alive;
         // requires an active CUDA context on the calling thread.
         let code = unsafe { (self.cu_ctx_synchronize)() };
@@ -452,6 +514,7 @@ impl CudaDriverApi {
         if bytes == 0 {
             return Ok(0);
         }
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         let mut dptr: CuDevicePtr = 0;
         // SAFETY: `self.cu_mem_alloc_v2` is valid while `self._lib` is alive,
         // `&mut dptr` is a valid aligned `CUdeviceptr` output pointer, and `bytes > 0`.
@@ -469,6 +532,7 @@ impl CudaDriverApi {
         if dptr == 0 {
             return Ok(());
         }
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         // SAFETY: Caller guarantees `dptr` is a valid, unfreed device allocation
         // with no in-flight asynchronous accesses remaining.
         let code = unsafe { (self.cu_mem_free_v2)(dptr) };
@@ -480,6 +544,7 @@ impl CudaDriverApi {
         if bytes == 0 {
             return Ok(ptr::null_mut());
         }
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         let mut host_ptr: *mut c_void = ptr::null_mut();
         // SAFETY: `self.cu_mem_host_alloc` is valid while `self._lib` is alive,
         // `&mut host_ptr` is a valid writable output pointer, and `bytes > 0`.
@@ -496,6 +561,7 @@ impl CudaDriverApi {
         if host_ptr.is_null() {
             return Ok(());
         }
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         // SAFETY: Caller guarantees `host_ptr` came from `mem_host_alloc` and is idle.
         let code = unsafe { (self.cu_mem_free_host)(host_ptr) };
         self.check_result("cuMemFreeHost", code)
@@ -515,6 +581,7 @@ impl CudaDriverApi {
         if bytes == 0 {
             return Ok(());
         }
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         // SAFETY: Caller guarantees valid non-overlapping `dst` and `src` bounds of `bytes`.
         let code = unsafe { (self.cu_memcpy_htod_v2)(dst, src, bytes) };
         self.check_result("cuMemcpyHtoD_v2", code)
@@ -534,6 +601,7 @@ impl CudaDriverApi {
         if bytes == 0 {
             return Ok(());
         }
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         // SAFETY: Caller guarantees valid `dst` host and `src` device bounds of `bytes`.
         let code = unsafe { (self.cu_memcpy_dtoh_v2)(dst, src, bytes) };
         self.check_result("cuMemcpyDtoH_v2", code)
@@ -602,6 +670,7 @@ impl CudaDriverApi {
 
     /// Creates a new CUDA stream (`cuStreamCreate`).
     pub fn stream_create(&self, flags: c_uint) -> Result<CuStream> {
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         let mut stream: CuStream = ptr::null_mut();
         // SAFETY: `self.cu_stream_create` is valid while `self._lib` is alive,
         // and `&mut stream` is a valid writable `CUstream` output pointer.
@@ -615,6 +684,7 @@ impl CudaDriverApi {
     /// # Safety
     /// `stream` must be a valid stream handle not already destroyed.
     pub unsafe fn stream_destroy(&self, stream: CuStream) -> Result<()> {
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         // SAFETY: Caller guarantees `stream` is a live `CUstream` handle.
         let code = unsafe { (self.cu_stream_destroy_v2)(stream) };
         self.check_result("cuStreamDestroy_v2", code)
@@ -717,6 +787,7 @@ impl CudaDriverApi {
                 "CUBIN image slice must not be empty",
             ));
         }
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         let mut module: CuModule = ptr::null_mut();
         // SAFETY: `cubin_bytes.as_ptr()` points to a valid embedded ELF CUBIN image
         // and `&mut module` is a valid writable `CUmodule` output pointer.
@@ -730,6 +801,7 @@ impl CudaDriverApi {
     /// # Safety
     /// `module` must be a live `CUmodule` with no in-flight kernels from it.
     pub unsafe fn module_unload(&self, module: CuModule) -> Result<()> {
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         // SAFETY: Caller guarantees `module` is live and idle.
         let code = unsafe { (self.cu_module_unload)(module) };
         self.check_result("cuModuleUnload", code)
@@ -782,6 +854,98 @@ impl CudaDriverApi {
             )
         };
         self.check_result("cuLaunchKernel", code)
+    }
+
+    /// Begins CUDA Graph stream capture on `stream` (`cuStreamBeginCapture_v2`).
+    ///
+    /// # Safety
+    /// `stream` must be a live non-default `CUstream` on the active context.
+    pub unsafe fn stream_begin_capture(&self, stream: CuStream, mode: c_uint) -> Result<()> {
+        // SAFETY: Caller guarantees `stream` is live and non-default.
+        let code = unsafe { (self.cu_stream_begin_capture_v2)(stream, mode) };
+        self.check_result("cuStreamBeginCapture_v2", code)
+    }
+
+    /// Ends CUDA Graph stream capture and returns the captured `CUgraph` (`cuStreamEndCapture`).
+    ///
+    /// # Safety
+    /// `stream` must currently be in capture mode started by `stream_begin_capture`.
+    pub unsafe fn stream_end_capture(&self, stream: CuStream) -> Result<CuGraph> {
+        let mut graph: CuGraph = ptr::null_mut();
+        // SAFETY: Caller guarantees `stream` is capturing; `&mut graph` is writable.
+        let code = unsafe { (self.cu_stream_end_capture)(stream, &mut graph) };
+        self.check_result("cuStreamEndCapture", code)?;
+        Ok(graph)
+    }
+
+    /// Queries stream capture status (`cuStreamIsCapturing`).
+    ///
+    /// # Safety
+    /// `stream` must be a live `CUstream`.
+    pub unsafe fn stream_is_capturing(&self, stream: CuStream) -> Result<c_int> {
+        let mut status: c_int = 0;
+        // SAFETY: Caller guarantees `stream` is live; `&mut status` is writable.
+        let code = unsafe { (self.cu_stream_is_capturing)(stream, &mut status) };
+        self.check_result("cuStreamIsCapturing", code)?;
+        Ok(status)
+    }
+
+    /// Queries the number of nodes captured inside `graph` (`cuGraphGetNodes(graph, NULL, &n)`).
+    ///
+    /// # Safety
+    /// `graph` must be a live `CUgraph`.
+    pub unsafe fn graph_node_count(&self, graph: CuGraph) -> Result<usize> {
+        let mut count: usize = 0;
+        // SAFETY: Passing `NULL` for `nodes` queries the exact node count per `cuda.h`.
+        let code = unsafe { (self.cu_graph_get_nodes)(graph, ptr::null_mut(), &mut count) };
+        self.check_result("cuGraphGetNodes", code)?;
+        Ok(count)
+    }
+
+    /// Instantiates a captured `CUgraph` into an executable `CUgraphExec` (`cuGraphInstantiateWithFlags`).
+    ///
+    /// # Safety
+    /// `graph` must be a live `CUgraph`.
+    pub unsafe fn graph_instantiate(&self, graph: CuGraph, flags: u64) -> Result<CuGraphExec> {
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
+        let mut exec: CuGraphExec = ptr::null_mut();
+        // SAFETY: Caller guarantees `graph` is live; `&mut exec` is writable.
+        let code = unsafe { (self.cu_graph_instantiate_with_flags)(&mut exec, graph, flags) };
+        self.check_result("cuGraphInstantiateWithFlags", code)?;
+        Ok(exec)
+    }
+
+    /// Launches an instantiated `CUgraphExec` onto `stream` (`cuGraphLaunch`).
+    ///
+    /// # Safety
+    /// `exec` and `stream` must be live on the active context, and every device pointer
+    /// captured inside `exec` must remain allocated and valid until `stream` completes.
+    pub unsafe fn graph_launch(&self, exec: CuGraphExec, stream: CuStream) -> Result<()> {
+        // SAFETY: Caller guarantees `exec`, `stream`, and all captured buffers remain live.
+        let code = unsafe { (self.cu_graph_launch)(exec, stream) };
+        self.check_result("cuGraphLaunch", code)
+    }
+
+    /// Destroys an instantiated `CUgraphExec` (`cuGraphExecDestroy`).
+    ///
+    /// # Safety
+    /// `exec` must be live and have no in-flight launches remaining.
+    pub unsafe fn graph_exec_destroy(&self, exec: CuGraphExec) -> Result<()> {
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
+        // SAFETY: Caller guarantees `exec` is live and idle.
+        let code = unsafe { (self.cu_graph_exec_destroy)(exec) };
+        self.check_result("cuGraphExecDestroy", code)
+    }
+
+    /// Destroys a `CUgraph` (`cuGraphDestroy`).
+    ///
+    /// # Safety
+    /// `graph` must be live and not already destroyed.
+    pub unsafe fn graph_destroy(&self, graph: CuGraph) -> Result<()> {
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
+        // SAFETY: Caller guarantees `graph` is live.
+        let code = unsafe { (self.cu_graph_destroy)(graph) };
+        self.check_result("cuGraphDestroy", code)
     }
 
     /// Converts a non-zero `CUresult` into a rich [`FerrumError::CudaDriver`].

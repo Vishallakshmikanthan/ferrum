@@ -13,6 +13,7 @@ use crate::ffi::{
     CU_EVENT_DEFAULT, CU_EVENT_DISABLE_TIMING, CU_STREAM_NON_BLOCKING, CuContext, CuDevice,
     CuEvent, CuStream, CudaDriverApi, DeviceAttribute,
 };
+use crate::roofline::GpuHardwareSpec;
 
 /// Owning handle to a retained CUDA Primary Context on a specific GPU ordinal.
 ///
@@ -25,6 +26,11 @@ pub struct CudaContext {
     raw_ctx: CuContext,
     device_name: String,
     compute_capability: (i32, i32),
+    sm_count: u32,
+    l2_cache_bytes: u64,
+    clock_rate_khz: u64,
+    memory_clock_rate_khz: u64,
+    memory_bus_width_bits: u32,
     max_threads_per_block: u32,
     max_grid_dim_x: u32,
     max_grid_dim_y: u32,
@@ -66,6 +72,23 @@ impl CudaContext {
         let device_name = api.device_name(device)?;
         let cc_major = api.device_attribute(device, DeviceAttribute::ComputeCapabilityMajor)?;
         let cc_minor = api.device_attribute(device, DeviceAttribute::ComputeCapabilityMinor)?;
+        let sm_count =
+            u32::try_from(api.device_attribute(device, DeviceAttribute::MultiprocessorCount)?)
+                .map_err(|_| FerrumError::Internal {
+                    message: "driver reported negative MULTIPROCESSOR_COUNT".to_string(),
+                })?;
+        let l2_cache_bytes =
+            u64::try_from(api.device_attribute(device, DeviceAttribute::L2CacheSizeBytes)?)
+                .unwrap_or(0);
+        let clock_rate_khz =
+            u64::try_from(api.device_attribute(device, DeviceAttribute::ClockRateKhz)?)
+                .unwrap_or(0);
+        let memory_clock_rate_khz =
+            u64::try_from(api.device_attribute(device, DeviceAttribute::MemoryClockRateKhz)?)
+                .unwrap_or(0);
+        let memory_bus_width_bits =
+            u32::try_from(api.device_attribute(device, DeviceAttribute::GlobalMemoryBusWidthBits)?)
+                .unwrap_or(0);
         let max_threads_per_block =
             u32::try_from(api.device_attribute(device, DeviceAttribute::MaxThreadsPerBlock)?)
                 .map_err(|_| FerrumError::Internal {
@@ -103,6 +126,11 @@ impl CudaContext {
             raw_ctx,
             device_name,
             compute_capability: (cc_major, cc_minor),
+            sm_count,
+            l2_cache_bytes,
+            clock_rate_khz,
+            memory_clock_rate_khz,
+            memory_bus_width_bits,
             max_threads_per_block,
             max_grid_dim_x,
             max_grid_dim_y,
@@ -184,6 +212,34 @@ impl CudaContext {
     /// Returns the queried `MAX_SHARED_MEMORY_PER_BLOCK` limit in bytes.
     pub fn max_shared_memory_per_block(&self) -> u32 {
         self.max_shared_memory_per_block
+    }
+
+    /// Returns the queried Streaming Multiprocessor count.
+    pub fn sm_count(&self) -> u32 {
+        self.sm_count
+    }
+
+    /// Returns the queried L2 cache size in bytes.
+    pub fn l2_cache_bytes(&self) -> u64 {
+        self.l2_cache_bytes
+    }
+
+    /// Builds a [`GpuHardwareSpec`] snapshot from live Driver API attributes.
+    pub fn hardware_spec(&self) -> GpuHardwareSpec {
+        GpuHardwareSpec {
+            device_name: self.device_name.clone(),
+            compute_capability: self.compute_capability,
+            sm_count: self.sm_count,
+            l2_cache_bytes: self.l2_cache_bytes,
+            clock_rate_khz: self.clock_rate_khz,
+            memory_clock_rate_khz: self.memory_clock_rate_khz,
+            memory_bus_width_bits: self.memory_bus_width_bits,
+            theoretical_dram_bw_gbps: GpuHardwareSpec::compute_theoretical_bw_gbps(
+                self.memory_clock_rate_khz,
+                self.memory_bus_width_bits,
+            ),
+            empirical_dram_bw_gbps: None,
+        }
     }
 
     /// Borrows the underlying Driver API table.

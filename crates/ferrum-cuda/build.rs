@@ -17,15 +17,20 @@ const KERNEL_SOURCES: &[(&str, &str)] = &[
     ("ROPE_CUBIN", "rope.cu"),
     ("TRANSFORMER_CUBIN", "transformer.cu"),
     ("PAGED_ATTENTION_CUBIN", "paged_attention.cu"),
+    ("FUSED_OPS_CUBIN", "fused_ops.cu"),
+    ("GEMM_TILED_CUBIN", "gemm_tiled.cu"),
 ];
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(ferrum_cuda_kernels)");
+    println!("cargo:rustc-check-cfg=cfg(ferrum_nvtx)");
     println!("cargo:rerun-if-env-changed=FERRUM_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-changed=build.rs");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let nvtx_shim_src = manifest_dir.join("csrc").join("nvtx_shim.c");
+    println!("cargo:rerun-if-changed={}", nvtx_shim_src.display());
     let kernel_dir = manifest_dir
         .join("..")
         .join("..")
@@ -104,6 +109,102 @@ fn main() {
 
     fs::write(out_dir.join("kernels_manifest.rs"), manifest_rs).expect("write kernels_manifest.rs");
     println!("cargo:rustc-cfg=ferrum_cuda_kernels");
+
+    // Compile optional NVTX3 C shim if `<nvtx3/nvToolsExt.h>` is present in the CUDA Toolkit.
+    try_build_nvtx_shim(&nvcc, ccbin.as_deref(), &nvtx_shim_src, &out_dir);
+}
+
+fn try_build_nvtx_shim(nvcc: &Path, ccbin: Option<&Path>, src: &Path, out_dir: &Path) {
+    if !src.is_file() {
+        return;
+    }
+    let Some(cuda_include) = find_cuda_include_dir(nvcc) else {
+        return;
+    };
+    if !cuda_include.join("nvtx3").join("nvToolsExt.h").is_file() {
+        return;
+    }
+
+    let obj_ext = if cfg!(target_os = "windows") {
+        "obj"
+    } else {
+        "o"
+    };
+    let obj_path = out_dir.join(format!("nvtx_shim.{obj_ext}"));
+
+    let mut compile_cmd = Command::new(nvcc);
+    if let Some(ccbin_dir) = ccbin {
+        compile_cmd.arg("-ccbin").arg(ccbin_dir);
+    }
+    if cfg!(target_os = "windows") {
+        // Match Rust's default dynamic MSVC runtime (`/MD`) to avoid LNK4098 conflicts.
+        compile_cmd.arg("-Xcompiler").arg("/MD");
+    }
+    compile_cmd
+        .arg("-x")
+        .arg("c")
+        .arg("-c")
+        .arg("-O2")
+        .arg(format!("-I{}", cuda_include.display()))
+        .arg(src)
+        .arg("-o")
+        .arg(&obj_path);
+
+    let compile_out = match compile_cmd.output() {
+        Ok(out) => out,
+        Err(err) => {
+            println!("cargo:warning=NVTX3 shim compile skipped ({err})");
+            return;
+        }
+    };
+    if !compile_out.status.success() {
+        let stderr = String::from_utf8_lossy(&compile_out.stderr);
+        println!("cargo:warning=NVTX3 shim compile failed; continuing with no-op NVTX: {stderr}");
+        return;
+    }
+
+    let archived = if cfg!(target_os = "windows") {
+        let lib_path = out_dir.join("ferrum_nvtx.lib");
+        let lib_exe = ccbin
+            .map(|dir| dir.join("lib.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("lib.exe"));
+        Command::new(lib_exe)
+            .arg("/NOLOGO")
+            .arg(format!("/OUT:{}", lib_path.display()))
+            .arg(&obj_path)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    } else {
+        let lib_path = out_dir.join("libferrum_nvtx.a");
+        Command::new("ar")
+            .arg("rcs")
+            .arg(&lib_path)
+            .arg(&obj_path)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+
+    if archived {
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
+        println!("cargo:rustc-link-lib=static=ferrum_nvtx");
+        println!("cargo:rustc-cfg=ferrum_nvtx");
+    } else {
+        println!("cargo:warning=NVTX3 shim archive failed; continuing with no-op NVTX");
+    }
+}
+
+fn find_cuda_include_dir(nvcc: &Path) -> Option<PathBuf> {
+    if let Ok(cuda_path) = env::var("CUDA_PATH") {
+        let candidate = PathBuf::from(cuda_path).join("include");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    nvcc.parent()
+        .and_then(Path::parent)
+        .map(|root| root.join("include"))
+        .filter(|dir| dir.is_dir())
 }
 
 fn find_nvcc() -> Option<PathBuf> {

@@ -140,6 +140,7 @@ impl CuBlasHandle {
             load_cublas_symbol(&lib, b"cublasSgemmStridedBatched\0")?;
         let cublas_gemm_ex: CublasGemmExFn = load_cublas_symbol(&lib, b"cublasGemmEx\0")?;
 
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         let mut handle: CublasHandle = ptr::null_mut();
         // SAFETY: Primary context is active, `cublas_create_v2` is resolved from `lib`,
         // and `&mut handle` is a valid writable output pointer.
@@ -179,6 +180,7 @@ impl CuBlasHandle {
         let k_i32 = checked_i32(k, "gemm_f32 K")?;
         let n_i32 = checked_i32(n, "gemm_f32 N")?;
 
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         self.bind_stream(stream)?;
 
         let alpha: f32 = 1.0;
@@ -249,6 +251,7 @@ impl CuBlasHandle {
             "gemm stride_c",
         )?;
 
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         self.bind_stream(stream)?;
 
         let alpha: f32 = 1.0;
@@ -321,6 +324,7 @@ impl CuBlasHandle {
         let n_i32 = checked_i32(n, "linear_nt N")?;
         let cuda_dtype = map_cublas_dtype(dtype)?;
 
+        let _cap_guard = crate::graph::acquire_non_capture_guard();
         self.bind_stream(stream)?;
 
         let alpha: f32 = 1.0;
@@ -367,6 +371,7 @@ impl CuBlasHandle {
 impl Drop for CuBlasHandle {
     fn drop(&mut self) {
         if !self.handle.is_null() {
+            let _cap_guard = crate::graph::acquire_non_capture_guard();
             let _ = self.ctx.make_current();
             // SAFETY: `self.handle` was created by `cublasCreate_v2` and `_lib` is still alive.
             let _ = unsafe { (self.cublas_destroy_v2)(self.handle) };
