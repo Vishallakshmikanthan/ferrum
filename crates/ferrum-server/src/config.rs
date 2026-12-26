@@ -34,6 +34,12 @@ pub struct ServerConfig {
     pub kv_block_size: usize,
     /// Total physical KV blocks in the paged pool (default `128`).
     pub kv_num_blocks: usize,
+    /// Maximum concurrently active sequences batched in the continuous scheduler (default `8`).
+    pub max_active_sequences: usize,
+    /// Hard token budget per forward iteration across chunked prefills + decodes (default `256`).
+    pub max_tokens_per_step: usize,
+    /// Maximum prompt tokens processed per sequence in a single chunked-prefill step (default `64`).
+    pub prefill_chunk_size: usize,
     /// Maximum allowed `max_tokens` per request.
     pub max_tokens_limit: usize,
     /// Default `max_tokens` when omitted by the client.
@@ -64,6 +70,9 @@ impl Default for ServerConfig {
             max_seq_len: 512,
             kv_block_size: 16,
             kv_num_blocks: 128,
+            max_active_sequences: 8,
+            max_tokens_per_step: 256,
+            prefill_chunk_size: 64,
             max_tokens_limit: 256,
             default_max_tokens: 64,
             max_messages: 64,
@@ -106,6 +115,20 @@ impl ServerConfig {
             return Err(FerrumError::invalid_input(format!(
                 "kv_num_blocks ({}) is too small for max_seq_len ({}) at kv_block_size ({}) — need at least {min_blocks} blocks",
                 self.kv_num_blocks, self.max_seq_len, self.kv_block_size
+            )));
+        }
+        if self.max_active_sequences == 0
+            || self.max_tokens_per_step == 0
+            || self.prefill_chunk_size == 0
+        {
+            return Err(FerrumError::invalid_input(
+                "max_active_sequences, max_tokens_per_step, and prefill_chunk_size must be > 0",
+            ));
+        }
+        if self.prefill_chunk_size > self.max_tokens_per_step {
+            return Err(FerrumError::invalid_input(format!(
+                "prefill_chunk_size ({}) cannot exceed max_tokens_per_step ({})",
+                self.prefill_chunk_size, self.max_tokens_per_step
             )));
         }
         if self.max_tokens_limit == 0 || self.default_max_tokens == 0 {

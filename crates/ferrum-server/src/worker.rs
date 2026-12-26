@@ -1,13 +1,17 @@
-//! Dedicated OS inference worker thread communicating over bounded Tokio channels.
+//! Dedicated OS inference worker thread running iteration-level continuous batching
+//! over bounded Tokio channels (Phase P06).
 //!
-//! Architectural invariant (`IMPLEMENTATION.md` Section 2):
+//! Architectural invariant (`IMPLEMENTATION.md` Sections 2 & 5):
 //! - The async HTTP runtime NEVER executes model forward passes or CUDA calls.
 //! - One dedicated OS thread owns the engine (`CpuQwen2Engine` or `CudaQwen2Engine`),
-//!   CUDA context/streams, and tokenizer cleanly until shutdown.
-//! - Requests arrive over a bounded `mpsc` channel (`try_send` -> HTTP `503` when full)
-//!   and stream tokens back over bounded per-request channels with cooperative
-//!   cancellation on client disconnect or request timeout.
+//!   paged KV physical pool, [`ContinuousScheduler`], CUDA context/streams, and tokenizer.
+//! - Incoming jobs arrive over a bounded `mpsc` channel (`try_send` -> HTTP `503` when full).
+//!   When idle, the worker sleeps on `blocking_recv()`; whenever active or queued work exists,
+//!   it drains newly arrived concurrent jobs with `try_recv()` between iterations, executes
+//!   ONE packed ragged batched forward pass across active sequences, and fans out live token
+//!   deltas over bounded per-request SSE channels with immediate cancel-on-disconnect cleanup.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
@@ -16,13 +20,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
 use ferrum_core::{DType, FerrumError, Result};
-use ferrum_engine::{
-    CpuPagedKvPool, CpuQwen2Engine, SamplingParams, StopReason, StreamControl,
-    generate_tokens_paged_streaming,
-};
+use ferrum_engine::{CpuPagedKvPool, CpuQwen2Engine, SamplingParams, StopReason};
 use ferrum_kv::{PagedKvManager, PrefixNamespace};
 use ferrum_model::{
     ChatMessage, FerrumTokenizer, Qwen2Config, WeightLoadDType, load_qwen2_weights,
+};
+use ferrum_scheduler::{
+    ContinuousScheduler, EnqueueRequest, SchedulerConfig, SchedulingMode, SequenceId,
+    SequenceStepEvent,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -58,7 +63,7 @@ impl WorkerBackendKind {
     }
 }
 
-/// Configuration for spawning a real local Qwen2 [`InferenceWorker`].
+/// Configuration for spawning a real local Qwen2 continuous-batching [`InferenceWorker`].
 #[derive(Debug, Clone)]
 pub struct WorkerLaunchConfig {
     /// Local offline model directory (`config.json`, `tokenizer.json`, `model.safetensors`).
@@ -71,6 +76,12 @@ pub struct WorkerLaunchConfig {
     pub kv_block_size: usize,
     /// Total physical KV blocks pre-allocated in the paged pool (`default 128`).
     pub kv_num_blocks: usize,
+    /// Maximum concurrently active sequences batched in one continuous-batching loop.
+    pub max_active_sequences: usize,
+    /// Maximum packed tokens processed per forward iteration (token budget).
+    pub max_tokens_per_step: usize,
+    /// Maximum prompt tokens per sequence in one chunked-prefill iteration.
+    pub prefill_chunk_size: usize,
 }
 
 /// Incremental stream event emitted from the worker thread to an HTTP handler.
@@ -108,9 +119,9 @@ pub enum WorkerStreamEvent {
 pub struct WorkerJob {
     /// Unique request ID (`chatcmpl-...`).
     pub request_id: String,
-    /// Tenant isolation scope for prefix caching (`"default"` if header omitted).
+    /// Tenant isolation scope for fair queueing and prefix caching (`"default"` if omitted).
     pub tenant_id: String,
-    /// Validated ChatML messages (tokenized inside the worker or pre-tokenized).
+    /// Validated ChatML messages (tokenized inside the worker).
     pub messages: Vec<ChatMessage>,
     /// Sampling parameters (`temperature`, `top_k`, `top_p`, `seed`, `max_new_tokens`).
     pub params: SamplingParams,
@@ -122,11 +133,9 @@ pub struct WorkerJob {
     pub event_tx: mpsc::Sender<WorkerStreamEvent>,
 }
 
-/// Dependency-injected execution trait run strictly on the dedicated worker OS thread.
-///
-/// Implemented by [`Qwen2WorkerExecutor`] (CPU & CUDA) and mock executors in tests.
+/// Dependency-injected serial execution trait for deterministic mock worker tests.
 pub trait WorkerExecutor {
-    /// Human-readable backend description (for example, `"cuda:0-bf16"`).
+    /// Human-readable backend description (for example, `"mock-slow"`).
     fn backend_label(&self) -> String;
 
     /// Model EOS stop token IDs merged into each request's sampling parameters.
@@ -138,7 +147,7 @@ pub trait WorkerExecutor {
     fn execute(&mut self, job: WorkerJob, metrics: &ServerMetrics) -> bool;
 }
 
-/// Real Qwen2 paged executor owned exclusively by the dedicated worker thread.
+/// Real Qwen2 engine + physical paged KV pool owned exclusively by the dedicated worker thread.
 enum RealEngine {
     Cpu {
         engine: Box<CpuQwen2Engine>,
@@ -151,16 +160,24 @@ enum RealEngine {
     },
 }
 
-struct Qwen2WorkerExecutor {
+struct ActiveStreamState {
+    event_tx: mpsc::Sender<WorkerStreamEvent>,
+    cancel_flag: Arc<AtomicBool>,
+    emitted_ids: Vec<u32>,
+    emitted_bytes: usize,
+}
+
+struct ContinuousQwen2Worker {
     engine: RealEngine,
-    kv_manager: PagedKvManager,
+    scheduler: ContinuousScheduler,
     base_namespace: PrefixNamespace,
     tokenizer: FerrumTokenizer,
     config: Qwen2Config,
     backend_label: String,
+    streams: HashMap<SequenceId, ActiveStreamState>,
 }
 
-impl Qwen2WorkerExecutor {
+impl ContinuousQwen2Worker {
     fn load(cfg: &WorkerLaunchConfig, metrics: &ServerMetrics) -> Result<Self> {
         let model_cfg = Qwen2Config::from_dir(&cfg.model_dir)?;
         let tokenizer = FerrumTokenizer::from_dir(&cfg.model_dir)?;
@@ -220,6 +237,18 @@ impl Qwen2WorkerExecutor {
         };
 
         let kv_manager = PagedKvManager::new(cfg.kv_num_blocks, cfg.kv_block_size)?;
+        let sched_cfg = SchedulerConfig {
+            mode: SchedulingMode::Continuous,
+            max_queue_depth: cfg.max_queue_depth.max(1),
+            max_active_sequences: cfg.max_active_sequences.max(1),
+            max_tokens_per_step: cfg.max_tokens_per_step.max(1),
+            prefill_chunk_size: cfg
+                .prefill_chunk_size
+                .max(1)
+                .min(cfg.max_tokens_per_step.max(1)),
+            ..SchedulerConfig::default()
+        };
+        let scheduler = ContinuousScheduler::new(sched_cfg, kv_manager)?;
         let base_namespace = PrefixNamespace::new(
             model_revision,
             "base",
@@ -227,31 +256,29 @@ impl Qwen2WorkerExecutor {
             tokenizer_config_hash,
             "default",
         )?;
-        metrics.observe_kv_state(kv_manager.allocator_stats(), kv_manager.prefix_metrics());
+
+        metrics.observe_kv_state(scheduler.allocator_stats(), scheduler.prefix_metrics());
+        metrics.observe_scheduler_state(&scheduler.metrics());
 
         Ok(Self {
             engine,
-            kv_manager,
+            scheduler,
             base_namespace,
             tokenizer,
             config: model_cfg,
             backend_label,
+            streams: HashMap::new(),
         })
     }
-}
 
-impl WorkerExecutor for Qwen2WorkerExecutor {
-    fn backend_label(&self) -> String {
-        self.backend_label.clone()
+    fn has_pending_work(&self) -> bool {
+        self.scheduler.has_pending_work()
     }
 
-    fn eos_token_ids(&self) -> Vec<u32> {
-        self.config.eos_token_ids()
-    }
-
-    fn execute(&mut self, mut job: WorkerJob, metrics: &ServerMetrics) -> bool {
+    fn admit_incoming_job(&mut self, mut job: WorkerJob, metrics: &ServerMetrics) {
         if job.cancel_flag.load(Ordering::Acquire) || job.event_tx.is_closed() {
-            return true;
+            metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+            return;
         }
 
         let prompt_tokens = match self.tokenizer.encode_chat(&job.messages, true) {
@@ -260,7 +287,7 @@ impl WorkerExecutor for Qwen2WorkerExecutor {
                 let _ = job.event_tx.blocking_send(WorkerStreamEvent::Failed {
                     message: format!("failed to tokenize chat messages: {err}"),
                 });
-                return false;
+                return;
             }
         };
 
@@ -272,59 +299,14 @@ impl WorkerExecutor for Qwen2WorkerExecutor {
                     job.max_seq_len
                 ),
             });
-            return false;
+            return;
         }
 
         if job.params.eos_token_ids.is_empty() {
             job.params.eos_token_ids = self.config.eos_token_ids();
         }
-        // Cap generation so total length never exceeds max_seq_len KV capacity.
         let remaining_kv = job.max_seq_len.saturating_sub(prompt_tokens.len());
         job.params.max_new_tokens = job.params.max_new_tokens.min(remaining_kv);
-
-        let mut emitted_ids: Vec<u32> = Vec::with_capacity(job.params.max_new_tokens);
-        let mut emitted_bytes = 0usize;
-        let mut cancelled = false;
-
-        let tokenizer = &self.tokenizer;
-        let event_tx = &job.event_tx;
-        let cancel_flag = &job.cancel_flag;
-
-        let mut on_token = |ev: ferrum_engine::TokenEvent| -> StreamControl {
-            if cancel_flag.load(Ordering::Acquire) || event_tx.is_closed() {
-                cancelled = true;
-                return StreamControl::Cancel;
-            }
-
-            if !ev.is_eos {
-                emitted_ids.push(ev.token_id);
-                if let Ok(decoded) = tokenizer.decode(&emitted_ids, true)
-                    && !decoded.ends_with('\u{FFFD}')
-                    && decoded.len() > emitted_bytes
-                    && decoded.is_char_boundary(emitted_bytes)
-                {
-                    let delta = decoded[emitted_bytes..].to_string();
-                    emitted_bytes = decoded.len();
-                    if event_tx
-                        .blocking_send(WorkerStreamEvent::Delta {
-                            text: delta,
-                            token_id: ev.token_id,
-                        })
-                        .is_err()
-                    {
-                        cancelled = true;
-                        return StreamControl::Cancel;
-                    }
-                }
-            }
-
-            if cancel_flag.load(Ordering::Acquire) || event_tx.is_closed() {
-                cancelled = true;
-                StreamControl::Cancel
-            } else {
-                StreamControl::Continue
-            }
-        };
 
         let tenant_ns = match self.base_namespace.with_tenant(&job.tenant_id) {
             Ok(ns) => ns,
@@ -332,82 +314,165 @@ impl WorkerExecutor for Qwen2WorkerExecutor {
                 let _ = job.event_tx.blocking_send(WorkerStreamEvent::Failed {
                     message: format!("invalid tenant namespace: {err}"),
                 });
-                return false;
+                return;
             }
         };
 
-        let gen_result = match &mut self.engine {
-            RealEngine::Cpu { engine, pool } => generate_tokens_paged_streaming(
-                engine.as_ref(),
-                &mut self.kv_manager,
-                pool,
-                &tenant_ns,
-                &prompt_tokens,
-                &job.params,
-                &mut on_token,
-            ),
-            #[cfg(feature = "cuda")]
-            RealEngine::Cuda { engine, pool } => generate_tokens_paged_streaming(
-                engine.as_ref(),
-                &mut self.kv_manager,
-                pool,
-                &tenant_ns,
-                &prompt_tokens,
-                &job.params,
-                &mut on_token,
-            ),
-        };
-        let _ = self.kv_manager.poll_reclaim();
-        metrics.observe_kv_state(
-            self.kv_manager.allocator_stats(),
-            self.kv_manager.prefix_metrics(),
-        );
-
-        match gen_result {
-            Ok(paged_res) => {
-                let res = paged_res.generation;
-                if cancelled || res.stop_reason == StopReason::Cancelled {
-                    return true;
-                }
-
-                // Flush any buffered UTF-8 suffix if the last token ended cleanly.
-                if let Ok(decoded) = self.tokenizer.decode(&emitted_ids, true)
-                    && decoded.len() > emitted_bytes
-                    && decoded.is_char_boundary(emitted_bytes)
-                {
-                    let tail = decoded[emitted_bytes..].to_string();
-                    if !tail.is_empty()
-                        && let Some(&last_id) = emitted_ids.last()
-                    {
-                        let _ = job.event_tx.blocking_send(WorkerStreamEvent::Delta {
-                            text: tail,
-                            token_id: last_id,
-                        });
-                    }
-                }
-
-                let finish_reason = match res.stop_reason {
-                    StopReason::EosToken(_) => "stop",
-                    StopReason::MaxTokens => "length",
-                    StopReason::Cancelled => return true,
-                };
-                metrics.observe_inference_timing(res.timings.prefill_ms, res.timings.decode_ms);
-                let _ = job.event_tx.blocking_send(WorkerStreamEvent::Finished {
-                    finish_reason,
-                    prompt_tokens: res.timings.prompt_tokens,
-                    completion_tokens: res.timings.generated_tokens,
-                    prefill_ms: res.timings.prefill_ms,
-                    decode_ms: res.timings.decode_ms,
-                });
-                false
+        let max_new = job.params.max_new_tokens;
+        let cancel_flag = Arc::clone(&job.cancel_flag);
+        match self.scheduler.enqueue(EnqueueRequest {
+            request_id: job.request_id,
+            tenant_id: job.tenant_id,
+            namespace: tenant_ns,
+            prompt_tokens,
+            sampling_params: job.params,
+            max_seq_len: job.max_seq_len,
+            cancel_flag: Arc::clone(&cancel_flag),
+            arrival_time: None,
+        }) {
+            Ok(seq_id) => {
+                self.streams.insert(
+                    seq_id,
+                    ActiveStreamState {
+                        event_tx: job.event_tx,
+                        cancel_flag,
+                        emitted_ids: Vec::with_capacity(max_new),
+                        emitted_bytes: 0,
+                    },
+                );
             }
             Err(err) => {
                 let _ = job.event_tx.blocking_send(WorkerStreamEvent::Failed {
                     message: err.to_string(),
                 });
-                false
             }
         }
+    }
+
+    fn sync_closed_receivers(&mut self) {
+        for state in self.streams.values() {
+            if state.event_tx.is_closed() {
+                state.cancel_flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn step_once(&mut self, metrics: &ServerMetrics) {
+        let step_res = match &mut self.engine {
+            RealEngine::Cpu { engine, pool } => self.scheduler.step(engine.as_ref(), pool),
+            #[cfg(feature = "cuda")]
+            RealEngine::Cuda { engine, pool } => self.scheduler.step(engine.as_ref(), pool),
+        };
+
+        match step_res {
+            Ok(events) => {
+                for ev in events {
+                    match ev.event {
+                        SequenceStepEvent::Token {
+                            token_id, is_eos, ..
+                        } => {
+                            if let Some(stream) = self.streams.get_mut(&ev.seq_id)
+                                && !is_eos
+                            {
+                                stream.emitted_ids.push(token_id);
+                                if let Ok(decoded) =
+                                    self.tokenizer.decode(&stream.emitted_ids, true)
+                                    && !decoded.ends_with('\u{FFFD}')
+                                    && decoded.len() > stream.emitted_bytes
+                                    && decoded.is_char_boundary(stream.emitted_bytes)
+                                {
+                                    let delta = decoded[stream.emitted_bytes..].to_string();
+                                    stream.emitted_bytes = decoded.len();
+                                    if stream
+                                        .event_tx
+                                        .blocking_send(WorkerStreamEvent::Delta {
+                                            text: delta,
+                                            token_id,
+                                        })
+                                        .is_err()
+                                    {
+                                        stream.cancel_flag.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+                        }
+                        SequenceStepEvent::Finished {
+                            stop_reason,
+                            prompt_tokens,
+                            generated_tokens,
+                            ttft_ms,
+                            e2e_ms,
+                            ..
+                        } => {
+                            if let Some(stream) = self.streams.remove(&ev.seq_id) {
+                                // Flush any remaining buffered UTF-8 suffix cleanly.
+                                if let Ok(decoded) =
+                                    self.tokenizer.decode(&stream.emitted_ids, true)
+                                    && decoded.len() > stream.emitted_bytes
+                                    && decoded.is_char_boundary(stream.emitted_bytes)
+                                {
+                                    let tail = decoded[stream.emitted_bytes..].to_string();
+                                    if !tail.is_empty()
+                                        && let Some(&last_id) = stream.emitted_ids.last()
+                                    {
+                                        let _ = stream.event_tx.blocking_send(
+                                            WorkerStreamEvent::Delta {
+                                                text: tail,
+                                                token_id: last_id,
+                                            },
+                                        );
+                                    }
+                                }
+                                let finish_reason = match stop_reason {
+                                    StopReason::EosToken(_) => "stop",
+                                    StopReason::MaxTokens => "length",
+                                    StopReason::Cancelled => {
+                                        metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    }
+                                };
+                                let decode_ms = (e2e_ms - ttft_ms).max(0.0);
+                                metrics.observe_inference_timing(ttft_ms, decode_ms);
+                                let _ =
+                                    stream.event_tx.blocking_send(WorkerStreamEvent::Finished {
+                                        finish_reason,
+                                        prompt_tokens,
+                                        completion_tokens: generated_tokens.len(),
+                                        prefill_ms: ttft_ms,
+                                        decode_ms,
+                                    });
+                            }
+                        }
+                        SequenceStepEvent::Cancelled { .. } => {
+                            let _ = self.streams.remove(&ev.seq_id);
+                            metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+                        }
+                        SequenceStepEvent::Failed { message } => {
+                            if let Some(stream) = self.streams.remove(&ev.seq_id) {
+                                let _ = stream
+                                    .event_tx
+                                    .blocking_send(WorkerStreamEvent::Failed { message });
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                // Fail remaining streams gracefully if the backend returned an unrecoverable error.
+                let msg = err.to_string();
+                for (_, stream) in self.streams.drain() {
+                    let _ = stream.event_tx.blocking_send(WorkerStreamEvent::Failed {
+                        message: msg.clone(),
+                    });
+                }
+            }
+        }
+
+        metrics.observe_kv_state(
+            self.scheduler.allocator_stats(),
+            self.scheduler.prefix_metrics(),
+        );
+        metrics.observe_scheduler_state(&self.scheduler.metrics());
     }
 }
 
@@ -439,15 +504,79 @@ impl fmt::Debug for InferenceWorker {
 }
 
 impl InferenceWorker {
-    /// Spawns a dedicated OS thread that loads the local Qwen2 model and serves jobs
-    /// over a bounded queue (`max_queue_depth`).
+    /// Spawns a dedicated OS thread that loads the local Qwen2 model and serves concurrent
+    /// requests via iteration-level continuous batching over a bounded queue (`max_queue_depth`).
     pub async fn spawn_qwen2(cfg: WorkerLaunchConfig, metrics: Arc<ServerMetrics>) -> Result<Self> {
-        let queue_depth = cfg.max_queue_depth;
-        let metrics_init = Arc::clone(&metrics);
-        Self::spawn_with_factory(queue_depth, metrics, move || {
-            Ok(Box::new(Qwen2WorkerExecutor::load(&cfg, &metrics_init)?))
+        if cfg.max_queue_depth == 0 {
+            return Err(FerrumError::invalid_input("max_queue_depth must be > 0"));
+        }
+
+        let (tx, mut rx) = mpsc::channel::<WorkerJob>(cfg.max_queue_depth);
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_worker = Arc::clone(&ready);
+        let metrics_worker = Arc::clone(&metrics);
+        let (init_tx, init_rx) = oneshot::channel::<Result<String>>();
+
+        let join_handle = thread::Builder::new()
+            .name("ferrum-inference-worker".to_string())
+            .spawn(move || {
+                let mut worker = match ContinuousQwen2Worker::load(&cfg, &metrics_worker) {
+                    Ok(w) => {
+                        let label = w.backend_label.clone();
+                        ready_worker.store(true, Ordering::Release);
+                        let _ = init_tx.send(Ok(label));
+                        w
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                loop {
+                    if !worker.has_pending_work() {
+                        match rx.blocking_recv() {
+                            Some(job) => {
+                                metrics_worker
+                                    .queued_requests
+                                    .fetch_sub(1, Ordering::Relaxed);
+                                worker.admit_incoming_job(job, &metrics_worker);
+                            }
+                            None => break,
+                        }
+                    }
+
+                    // Drain any concurrently arrived requests before executing the next batch step.
+                    while let Ok(job) = rx.try_recv() {
+                        metrics_worker
+                            .queued_requests
+                            .fetch_sub(1, Ordering::Relaxed);
+                        worker.admit_incoming_job(job, &metrics_worker);
+                    }
+
+                    worker.sync_closed_receivers();
+                    worker.step_once(&metrics_worker);
+                }
+
+                let _ = worker.scheduler.kv_manager_mut().wait_and_reclaim_all();
+                ready_worker.store(false, Ordering::Release);
+            })
+            .map_err(|err| FerrumError::Io {
+                path: None,
+                source: err,
+            })?;
+
+        let backend_label = init_rx.await.map_err(|_| FerrumError::Internal {
+            message: "inference worker exited unexpectedly during initialization".to_string(),
+        })??;
+
+        Ok(Self {
+            tx: Some(tx),
+            ready,
+            backend_label,
+            metrics,
+            join_handle: Some(join_handle),
         })
-        .await
     }
 
     /// Spawns a dedicated OS thread backed by any custom [`WorkerExecutor`] factory

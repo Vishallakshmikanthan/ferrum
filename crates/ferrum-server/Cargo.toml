@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = []
-cuda = ["ferrum-engine/cuda"]
+cuda = ["ferrum-engine/cuda", "ferrum-scheduler/cuda"]
 
 [dependencies]
 axum.workspace = true
@@ -20,6 +20,7 @@ ferrum-core.workspace = true
 ferrum-engine.workspace = true
 ferrum-kv.workspace = true
 ferrum-model.workspace = true
+ferrum-scheduler.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true

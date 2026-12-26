@@ -163,6 +163,9 @@ async fn real_synthetic_qwen2_endpoints_streaming_and_strict_validation() {
             max_queue_depth: server_cfg.max_queue_depth,
             kv_block_size: server_cfg.kv_block_size,
             kv_num_blocks: server_cfg.kv_num_blocks,
+            max_active_sequences: server_cfg.max_active_sequences,
+            max_tokens_per_step: server_cfg.max_tokens_per_step,
+            prefill_chunk_size: server_cfg.prefill_chunk_size,
         },
         Arc::clone(&metrics),
     )
@@ -539,6 +542,9 @@ async fn paged_prefix_cache_enforces_cross_tenant_isolation_and_exposes_metrics(
             max_queue_depth: server_cfg.max_queue_depth,
             kv_block_size: server_cfg.kv_block_size,
             kv_num_blocks: server_cfg.kv_num_blocks,
+            max_active_sequences: server_cfg.max_active_sequences,
+            max_tokens_per_step: server_cfg.max_tokens_per_step,
+            prefill_chunk_size: server_cfg.prefill_chunk_size,
         },
         Arc::clone(&metrics),
     )
@@ -647,6 +653,112 @@ async fn paged_prefix_cache_enforces_cross_tenant_isolation_and_exposes_metrics(
         .await
         .expect("bad tenant");
     assert_eq!(bad_tenant.status(), 400);
+
+    srv.stop().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn concurrent_continuous_batching_serves_multiple_streaming_clients_with_metrics() {
+    let dir = unique_temp_dir("qwen2_p06_concurrent_sse");
+    let cfg = tiny_test_qwen2_config();
+    write_synthetic_qwen2_checkpoint(&dir, &cfg, DType::F32, 2026).expect("write fixture");
+
+    let server_cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        model_id: "tiny-qwen2-cb".to_string(),
+        model_aliases: vec!["ferrum-local".to_string()],
+        max_seq_len: 64,
+        kv_block_size: 4,
+        kv_num_blocks: 48,
+        max_active_sequences: 4,
+        max_tokens_per_step: 16,
+        prefill_chunk_size: 4,
+        max_tokens_limit: 12,
+        default_max_tokens: 6,
+        ..ServerConfig::default()
+    };
+
+    let metrics = Arc::new(ServerMetrics::new());
+    let worker = InferenceWorker::spawn_qwen2(
+        WorkerLaunchConfig {
+            model_dir: dir.clone(),
+            backend: WorkerBackendKind::CpuF32,
+            max_queue_depth: server_cfg.max_queue_depth,
+            kv_block_size: server_cfg.kv_block_size,
+            kv_num_blocks: server_cfg.kv_num_blocks,
+            max_active_sequences: server_cfg.max_active_sequences,
+            max_tokens_per_step: server_cfg.max_tokens_per_step,
+            prefill_chunk_size: server_cfg.prefill_chunk_size,
+        },
+        Arc::clone(&metrics),
+    )
+    .await
+    .expect("spawn continuous batching worker");
+
+    let state = AppState::new(server_cfg, worker, Arc::clone(&metrics)).expect("state");
+    let srv = SpawnedServer::start(state).await;
+    let client = reqwest::Client::new();
+
+    // Launch 4 concurrent streaming SSE requests across 4 tenants simultaneously!
+    let mut tasks = Vec::new();
+    for i in 0..4 {
+        let c = client.clone();
+        let url = srv.url("/v1/chat/completions");
+        tasks.push(tokio::spawn(async move {
+            let resp = c
+                .post(url)
+                .header("X-Ferrum-Tenant", format!("tenant-{i}"))
+                .json(&serde_json::json!({
+                    "model": "ferrum-local",
+                    "messages": [{"role": "user", "content": format!("hello world rust cuda {i}")}],
+                    "max_tokens": 4 + i,
+                    "temperature": 0.0,
+                    "stream": true
+                }))
+                .send()
+                .await
+                .expect("concurrent sse req");
+            assert_eq!(resp.status(), 200);
+            let body = resp.text().await.expect("sse body");
+            assert!(
+                body.contains("chat.completion.chunk"),
+                "missing chunks: {body}"
+            );
+            assert!(body.contains("data: [DONE]"), "missing [DONE]: {body}");
+        }));
+    }
+
+    for t in tasks {
+        t.await.expect("join concurrent sse client");
+    }
+
+    let snap = metrics.snapshot();
+    assert_eq!(snap.requests_succeeded, 4);
+    assert_eq!(snap.active_requests, 0);
+    assert_eq!(snap.queued_requests, 0);
+    assert_eq!(
+        snap.kv_blocks_allocated, 0,
+        "zero KV leaks after concurrent batch"
+    );
+    assert_eq!(snap.scheduler_active_sequences, 0);
+    assert!(snap.scheduler_iterations_total > 0);
+    assert!(snap.scheduler_prefill_chunks_total >= 4);
+    assert!(snap.scheduler_batched_decode_tokens_total >= 4);
+
+    let prom = client
+        .get(srv.url("/metrics"))
+        .send()
+        .await
+        .expect("metrics")
+        .text()
+        .await
+        .expect("prom text");
+    assert!(prom.contains("ferrum_scheduler_iterations_total"));
+    assert!(prom.contains("ferrum_scheduler_prefill_chunks_total"));
+    assert!(prom.contains("ferrum_scheduler_batched_decode_tokens_total"));
+    assert!(prom.contains("ferrum_scheduler_queue_delay_seconds_total"));
 
     srv.stop().await;
     let _ = fs::remove_dir_all(&dir);

@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use ferrum_kv::{AllocatorStats, PrefixCacheMetrics};
+use ferrum_scheduler::SchedulerMetricsSnapshot;
 
 /// Snapshot of live server metrics for structured assertions and telemetry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +54,22 @@ pub struct MetricsSnapshot {
     pub prefix_cache_tokens_reused: u64,
     /// Cumulative prefix blocks evicted by LRU.
     pub prefix_cache_evictions: u64,
+    /// Currently active sequences inside the continuous batching scheduler.
+    pub scheduler_active_sequences: u64,
+    /// Currently queued sequences waiting inside the fair scheduler queue.
+    pub scheduler_queued_sequences: u64,
+    /// Total batched forward iterations executed by the scheduler.
+    pub scheduler_iterations_total: u64,
+    /// Cumulative prefill chunks executed across all iterations.
+    pub scheduler_prefill_chunks_total: u64,
+    /// Cumulative decode tokens executed inside batched iterations.
+    pub scheduler_batched_decode_tokens_total: u64,
+    /// Cumulative starvation-prevention aging boosts applied.
+    pub scheduler_starvation_boosts_total: u64,
+    /// Cumulative memory-pressure admission deferrals.
+    pub scheduler_memory_deferrals_total: u64,
+    /// Cumulative queue wait delay in microseconds across admitted requests.
+    pub scheduler_queue_delay_micros_total: u64,
 }
 
 /// Thread-safe Prometheus metrics registry for `ferrum-server`.
@@ -83,6 +100,14 @@ pub struct ServerMetrics {
     pub(crate) prefix_cache_block_misses: AtomicU64,
     pub(crate) prefix_cache_tokens_reused: AtomicU64,
     pub(crate) prefix_cache_evictions: AtomicU64,
+    pub(crate) scheduler_active_sequences: AtomicU64,
+    pub(crate) scheduler_queued_sequences: AtomicU64,
+    pub(crate) scheduler_iterations_total: AtomicU64,
+    pub(crate) scheduler_prefill_chunks_total: AtomicU64,
+    pub(crate) scheduler_batched_decode_tokens_total: AtomicU64,
+    pub(crate) scheduler_starvation_boosts_total: AtomicU64,
+    pub(crate) scheduler_memory_deferrals_total: AtomicU64,
+    pub(crate) scheduler_queue_delay_micros_total: AtomicU64,
 }
 
 impl ServerMetrics {
@@ -125,6 +150,28 @@ impl ServerMetrics {
             .store(prefix.evictions, Ordering::Relaxed);
     }
 
+    /// Publishes latest continuous-batching scheduler metrics.
+    pub fn observe_scheduler_state(&self, sched: &SchedulerMetricsSnapshot) {
+        self.scheduler_active_sequences
+            .store(sched.active_sequences as u64, Ordering::Relaxed);
+        self.scheduler_queued_sequences
+            .store(sched.queued_sequences as u64, Ordering::Relaxed);
+        self.scheduler_iterations_total
+            .store(sched.iterations_total, Ordering::Relaxed);
+        self.scheduler_prefill_chunks_total
+            .store(sched.prefill_chunks_executed, Ordering::Relaxed);
+        self.scheduler_batched_decode_tokens_total
+            .store(sched.decode_tokens_batched, Ordering::Relaxed);
+        self.scheduler_starvation_boosts_total
+            .store(sched.starvation_boosts_total, Ordering::Relaxed);
+        self.scheduler_memory_deferrals_total
+            .store(sched.memory_deferrals_total, Ordering::Relaxed);
+        self.scheduler_queue_delay_micros_total.store(
+            (sched.queue_delay_ms_sum.max(0.0) * 1_000.0) as u64,
+            Ordering::Relaxed,
+        );
+    }
+
     /// Captures an atomic snapshot for unit/integration assertions.
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
@@ -151,6 +198,24 @@ impl ServerMetrics {
             prefix_cache_block_misses: self.prefix_cache_block_misses.load(Ordering::Relaxed),
             prefix_cache_tokens_reused: self.prefix_cache_tokens_reused.load(Ordering::Relaxed),
             prefix_cache_evictions: self.prefix_cache_evictions.load(Ordering::Relaxed),
+            scheduler_active_sequences: self.scheduler_active_sequences.load(Ordering::Relaxed),
+            scheduler_queued_sequences: self.scheduler_queued_sequences.load(Ordering::Relaxed),
+            scheduler_iterations_total: self.scheduler_iterations_total.load(Ordering::Relaxed),
+            scheduler_prefill_chunks_total: self
+                .scheduler_prefill_chunks_total
+                .load(Ordering::Relaxed),
+            scheduler_batched_decode_tokens_total: self
+                .scheduler_batched_decode_tokens_total
+                .load(Ordering::Relaxed),
+            scheduler_starvation_boosts_total: self
+                .scheduler_starvation_boosts_total
+                .load(Ordering::Relaxed),
+            scheduler_memory_deferrals_total: self
+                .scheduler_memory_deferrals_total
+                .load(Ordering::Relaxed),
+            scheduler_queue_delay_micros_total: self
+                .scheduler_queue_delay_micros_total
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -161,6 +226,7 @@ impl ServerMetrics {
             (self.prefill_duration_ms_sum_micros.load(Ordering::Relaxed) as f64) / 1_000_000.0;
         let decode_sec =
             (self.decode_duration_ms_sum_micros.load(Ordering::Relaxed) as f64) / 1_000_000.0;
+        let queue_delay_sec = (s.scheduler_queue_delay_micros_total as f64) / 1_000_000.0;
 
         format!(
             concat!(
@@ -225,6 +291,30 @@ impl ServerMetrics {
                 "# HELP ferrum_prefix_cache_evictions_total Cached prefix blocks evicted via LRU.\n",
                 "# TYPE ferrum_prefix_cache_evictions_total counter\n",
                 "ferrum_prefix_cache_evictions_total {}\n",
+                "# HELP ferrum_scheduler_active_sequences Active sequences batched inside the continuous scheduler.\n",
+                "# TYPE ferrum_scheduler_active_sequences gauge\n",
+                "ferrum_scheduler_active_sequences {}\n",
+                "# HELP ferrum_scheduler_queued_sequences Sequences waiting inside the fair scheduler queue.\n",
+                "# TYPE ferrum_scheduler_queued_sequences gauge\n",
+                "ferrum_scheduler_queued_sequences {}\n",
+                "# HELP ferrum_scheduler_iterations_total Total batched forward iterations executed.\n",
+                "# TYPE ferrum_scheduler_iterations_total counter\n",
+                "ferrum_scheduler_iterations_total {}\n",
+                "# HELP ferrum_scheduler_prefill_chunks_total Cumulative prefill chunks executed.\n",
+                "# TYPE ferrum_scheduler_prefill_chunks_total counter\n",
+                "ferrum_scheduler_prefill_chunks_total {}\n",
+                "# HELP ferrum_scheduler_batched_decode_tokens_total Cumulative decode tokens batched across iterations.\n",
+                "# TYPE ferrum_scheduler_batched_decode_tokens_total counter\n",
+                "ferrum_scheduler_batched_decode_tokens_total {}\n",
+                "# HELP ferrum_scheduler_starvation_boosts_total Starvation-prevention aging boosts applied.\n",
+                "# TYPE ferrum_scheduler_starvation_boosts_total counter\n",
+                "ferrum_scheduler_starvation_boosts_total {}\n",
+                "# HELP ferrum_scheduler_memory_deferrals_total Admission deferrals caused by KV memory headroom limits.\n",
+                "# TYPE ferrum_scheduler_memory_deferrals_total counter\n",
+                "ferrum_scheduler_memory_deferrals_total {}\n",
+                "# HELP ferrum_scheduler_queue_delay_seconds_total Cumulative request queue wait delay in seconds.\n",
+                "# TYPE ferrum_scheduler_queue_delay_seconds_total counter\n",
+                "ferrum_scheduler_queue_delay_seconds_total {:.6}\n",
             ),
             s.requests_total,
             s.requests_succeeded,
@@ -251,6 +341,14 @@ impl ServerMetrics {
             s.prefix_cache_block_misses,
             s.prefix_cache_tokens_reused,
             s.prefix_cache_evictions,
+            s.scheduler_active_sequences,
+            s.scheduler_queued_sequences,
+            s.scheduler_iterations_total,
+            s.scheduler_prefill_chunks_total,
+            s.scheduler_batched_decode_tokens_total,
+            s.scheduler_starvation_boosts_total,
+            s.scheduler_memory_deferrals_total,
+            queue_delay_sec,
         )
     }
 }

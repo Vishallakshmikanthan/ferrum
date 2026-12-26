@@ -150,6 +150,18 @@ enum Commands {
         #[arg(long)]
         kv_blocks: Option<usize>,
 
+        /// Maximum concurrently active sequences batched in continuous scheduling (default 8).
+        #[arg(long, default_value_t = 8)]
+        max_active: usize,
+
+        /// Maximum packed tokens processed per batched iteration (default 256).
+        #[arg(long, default_value_t = 256)]
+        max_batch_tokens: usize,
+
+        /// Maximum prompt tokens per sequence per chunked-prefill step (default 64).
+        #[arg(long, default_value_t = 64)]
+        prefill_chunk_size: usize,
+
         /// Default `max_tokens` when omitted in client requests.
         #[arg(long, default_value_t = 64)]
         default_max_tokens: usize,
@@ -421,6 +433,9 @@ fn main() -> ExitCode {
             max_tokens,
             block_size,
             kv_blocks,
+            max_active,
+            max_batch_tokens,
+            prefill_chunk_size,
             default_max_tokens,
             max_queue,
             timeout_secs,
@@ -437,6 +452,9 @@ fn main() -> ExitCode {
             max_seq,
             block_size,
             kv_blocks,
+            max_active,
+            max_batch_tokens,
+            prefill_chunk_size,
             max_tokens,
             default_max_tokens,
             max_queue,
