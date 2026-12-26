@@ -1,0 +1,10 @@
+/target/
+**/*.bc
+**/*.ptx
+**/*.cubin
+**/*.ll
+**/*.o
+**/*.obj
+**/*.oxart
+**/*.lean
+**/.*.oxide-pipeline.lock

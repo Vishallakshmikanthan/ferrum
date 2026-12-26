@@ -1,0 +1,20 @@
+[package]
+name = "ferrum-oxide-verify-exp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "FERRUM Phase P09-T03 compile-time Lean 4 GPU kernel verification preview (positive proofs + compile-fail bug demos)"
+
+[workspace]
+
+[features]
+default = []
+# Deliberate GPU safety bugs to prove Lean 4 rejects them at compile time:
+buggy_race = []
+buggy_divergent_barrier = []
+
+[dependencies]
+cuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "32b93c104dc6e6445a9884f8e16f4862f2da951f" }
+cuda-host = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "32b93c104dc6e6445a9884f8e16f4862f2da951f" }
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "32b93c104dc6e6445a9884f8e16f4862f2da951f" }
