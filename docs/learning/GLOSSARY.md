@@ -108,3 +108,14 @@ This glossary grows with each completed phase. Every acronym and systems term in
 | Prefix Namespace | — | P05 | Strict isolation tuple `(model_revision, adapter_id, dtype, tokenizer_config_hash, tenant_id)` scoping all prefix cache lookups and insertions. |
 | Sealed Block | — | P05 | Full physical KV block (`B` tokens) marked immutable so multiple sequences or the prefix cache can share it safely without in-place mutation. |
 | Suffix Prefill | — | P05 | Running prefill strictly over uncached trailing prompt tokens starting at `start_pos = matched_prefix_tokens > 0` while attending to cached prefix blocks. |
+| Chunked Prefill | — | P06 | Splitting a long prompt's uncached suffix into `<= prefill_chunk_size` slices executed across iterations alongside active decode tokens so no long prompt stalls active streams. |
+| Continuous Batching | — | P06 | Iteration-level scheduling that adds waiting requests and removes finished/cancelled requests between single Transformer forward passes. |
+| Fair Queueing (Tenant Round-Robin) | — | P06 | Rotating admission turns across per-tenant waiting queues so one flooding tenant cannot starve other tenants. |
+| Fixed Request Trace | — | P06 | Deterministic list of `(arrival_offset_ms, tenant_id, prompt_tokens, max_new_tokens, seed)` replayed identically across scheduling modes for controlled comparisons. |
+| Goodput (SLO Goodput) | — | P06 | Throughput counted strictly over requests meeting every declared latency SLO (`TTFT <= max_ttft_ms` AND `TPOT <= max_tpot_ms`). |
+| Head-of-Line Blocking | HoL | P06 | Queue or batch stall where one long sequence blocks shorter or newer requests behind it. |
+| Packed (Ragged) Batching | — | P06 | Concatenating variable-length active token slices into `[T_batch, hidden]` with zero padding tokens using CSR block tables (`RaggedPagedKvMeta`). |
+| Queue Delay | — | P06 | Wall-clock duration from request arrival (`enqueue`) until scheduler admission (`Queued -> Prefill`). |
+| Service Level Objective | SLO | P06 | Explicit user-facing latency bound (for example, `TTFT <= 500 ms` and `TPOT <= 40 ms`). |
+| Starvation Prevention (Aging Boost) | — | P06 | Promoting any waiting request whose wait exceeds `max_wait_iterations_before_boost` ahead of younger requests so no request waits indefinitely. |
+| Static Batching | — | P06 | Batching up to `B` requests together and holding admission closed until every sequence in the batch finishes. |

@@ -14,6 +14,7 @@ This index tracks every phase, task lesson, architecture reference, and decision
 - [ADR 0004: Qwen2 Safetensors Loading, Tiled Online-Softmax GQA Attention, and Mixed-Precision GPU Execution](../adr/0004-p03-qwen2-safetensors-tiled-online-softmax-and-mixed-precision.md)
 - [ADR 0005: Dedicated Inference Worker Thread, Bounded Backpressure Channels, Fail-Closed Security, and Documented OpenAI Subset](../adr/0005-p04-dedicated-worker-bounded-channels-and-openai-subset.md)
 - [ADR 0006: Safe Paged KV Control Plane, Custom Paged GQA Attention Kernels, Tenant-Scoped Prefix Caching, and Deferred CPU Offload](../adr/0006-p05-paged-kv-block-allocator-attention-and-prefix-cache.md)
+- [ADR 0007: Ragged Batched Paged Attention, Continuous Scheduler, Chunked Prefill, and Multi-Tenant Fair Queueing](../adr/0007-p06-ragged-batched-paged-attention-continuous-scheduler-and-chunked-prefill.md)
 
 ## Progress Table
 
@@ -35,11 +36,13 @@ This index tracks every phase, task lesson, architecture reference, and decision
 | P04 | T01 | Developer CLI (`doctor`, `model`, `run`, `serve`, `bench`) & offline models | [P04-T01](P04-T01-developer-cli-and-offline-model-management.md) | verified | Passed (approved by owner) |
 | P04 | T02 | Axum HTTP/SSE server & documented OpenAI-compatible subset API | [P04-T02](P04-T02-axum-http-sse-openai-subset-api.md) | verified | Passed (approved by owner) |
 | P04 | T03 | Bounded channels, timeouts, disconnect cancellation, auth, rate limits & clients | [P04-T03](P04-T03-backpressure-cancellation-auth-rate-limits-and-clients.md) | verified | Passed (approved by owner) |
-| P05 | T01 | KV cache memory derivation and fragmentation modeling | [P05-T01](P05-T01-kv-memory-math-and-fragmentation.md) | verified | Passed (awaiting owner review) |
-| P05 | T02 | Block allocator, block tables, generation IDs, refcounts, CoW & event reclaim | [P05-T02](P05-T02-block-allocator-tables-cow-and-event-reclaim.md) | verified | Passed (awaiting owner review) |
-| P05 | T03 | Custom CUDA paged attention kernel and paged KV engine integration | [P05-T03](P05-T03-paged-attention-kernel-and-engine-integration.md) | verified | Passed (awaiting owner review) |
-| P05 | T04 | Tenant-scoped prefix cache, LRU eviction, metrics & offload cost analysis | [P05-T04](P05-T04-tenant-prefix-cache-lru-eviction-and-metrics.md) | verified | Passed (awaiting owner review) |
-| P06 | T01–T03 | Continuous batching and scheduling | — | planned | Not started |
+| P05 | T01 | KV cache memory derivation and fragmentation modeling | [P05-T01](P05-T01-kv-memory-math-and-fragmentation.md) | verified | Passed (approved by owner) |
+| P05 | T02 | Block allocator, block tables, generation IDs, refcounts, CoW & event reclaim | [P05-T02](P05-T02-block-allocator-tables-cow-and-event-reclaim.md) | verified | Passed (approved by owner) |
+| P05 | T03 | Custom CUDA paged attention kernel and paged KV engine integration | [P05-T03](P05-T03-paged-attention-kernel-and-engine-integration.md) | verified | Passed (approved by owner) |
+| P05 | T04 | Tenant-scoped prefix cache, LRU eviction, metrics & offload cost analysis | [P05-T04](P05-T04-tenant-prefix-cache-lru-eviction-and-metrics.md) | verified | Passed (approved by owner) |
+| P06 | T01 | Iteration-level continuous batching, sequence state machine, budgets & ragged paged kernels | [P06-T01](P06-T01-iteration-level-continuous-batching-and-budgets.md) | verified | Passed (awaiting owner review) |
+| P06 | T02 | Chunked prefill, fair multi-tenant queueing, starvation aging, cancellation & backpressure | [P06-T02](P06-T02-chunked-prefill-fair-queueing-cancellation-and-backpressure.md) | verified | Passed (awaiting owner review) |
+| P06 | T03 | Fixed-trace comparison (`Sequential` vs `StaticBatch` vs `Continuous`), SLO goodput & concurrency sweep | [P06-T03](P06-T03-fixed-trace-scheduling-comparison-and-slo-goodput.md) | verified | Passed (awaiting owner review) |
 | P07 | T01–T04 | Hardware-aware optimization (Nsight, fusion, CUDA Graphs) | — | planned | Not started |
 | P08 | T01–T04 | Quantization and speculative decoding | — | planned | Not started |
 | P09 | T01–T03 | Experimental native CUDA Rust (`cuda-oxide`, `cutile-rs`) | — | planned | Not started |

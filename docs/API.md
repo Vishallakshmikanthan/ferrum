@@ -6,6 +6,7 @@ FERRUM exposes a **strict, documented subset** of the OpenAI Chat Completions AP
 - **Loopback default**: `ferrum serve` binds `127.0.0.1:8080` by default (local-only, no LAN/WAN exposure).
 - **Fail-closed remote access**: Binding any non-loopback address (for example, `0.0.0.0`) is refused at startup unless **both** `--api-key <SECRET>` and `--rate-limit-rpm <N>` are explicitly configured.
 - **No prompt logging by default**: Logs record request IDs, model names, message counts, token counts, and latencies — never raw user prompts.
+- **Iteration-level continuous batching & chunked prefill (P06)**: `ferrum serve` schedules concurrent HTTP/SSE requests at iteration granularity (`--max-active`, default `8`; `--max-batch-tokens`, default `256`; `--prefill-chunk-size`, default `64`) with tenant round-robin fairness, starvation aging boosts, and zero-padding ragged GPU batching.
 - **Tenant-scoped prefix caching (P05)**: `ferrum serve` executes over a pre-allocated paged KV block pool (`--block-size`, default `16`; `--kv-blocks`, auto-sized or explicit) with Automatic Prefix Caching keyed by `(model_revision, adapter_id, dtype, tokenizer_config_hash, block_size, exact_token_prefix, tenant_id)`. Pass `X-Ferrum-Tenant: <tenant-id>` to isolate tenants; cached KV blocks from tenant `A` can never be matched or revived by tenant `B`.
 - **Bounded backpressure**: Incoming requests enter a bounded worker queue (`--max-queue`, default `16`); full queues return HTTP `503 Service Unavailable`. Per-request SSE channels are bounded (`32`).
 - **Cancellation & timeouts**: Client disconnects drop the SSE stream and immediately cancel GPU decode on the next token via cooperative `AtomicBool` cancellation, releasing paged KV cache blocks via hardware completion fences and resetting `ferrum_active_requests` to `0`. Hard deadlines (`--timeout-secs`, default `60`) cancel work and return HTTP `504 Gateway Timeout` on non-stream requests.
@@ -83,9 +84,10 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 ## Prometheus Metrics (`GET /metrics`)
-In addition to P04 request, queue, token, and timing metrics, Phase P05 exports live paged KV pool and prefix cache telemetry:
+In addition to P04 request, queue, token, and timing metrics, Phases P05–P06 export live paged KV pool, prefix cache, and continuous-batching scheduler telemetry:
 - **KV pool gauges**: `ferrum_kv_blocks_total`, `ferrum_kv_blocks_allocated`, `ferrum_kv_blocks_free`, `ferrum_kv_blocks_cached_evictable`, `ferrum_kv_blocks_pending_reclaim`
 - **Prefix cache counters**: `ferrum_prefix_cache_lookups_total`, `ferrum_prefix_cache_block_hits_total`, `ferrum_prefix_cache_block_misses_total`, `ferrum_prefix_cache_tokens_reused_total`, `ferrum_prefix_cache_evictions_total`
+- **Continuous scheduler gauges & counters**: `ferrum_scheduler_active_sequences`, `ferrum_scheduler_queued_sequences`, `ferrum_scheduler_iterations_total`, `ferrum_scheduler_prefill_chunks_total`, `ferrum_scheduler_batched_decode_tokens_total`, `ferrum_scheduler_starvation_boosts_total`, `ferrum_scheduler_memory_deferrals_total`, `ferrum_scheduler_queue_delay_seconds_total`
 
 ## Python `openai` SDK Example
 
