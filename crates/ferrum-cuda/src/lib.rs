@@ -27,7 +27,7 @@ pub use context::{CudaContext, CudaEvent, CudaStream};
 #[cfg(feature = "cuda")]
 pub use cublas::CuBlasHandle;
 #[cfg(feature = "cuda")]
-pub use kernels::{CudaKernels, compiled_cuda_arch};
+pub use kernels::{CudaKernels, RaggedPagedKvMeta, compiled_cuda_arch};
 #[cfg(feature = "cuda")]
 pub use memory::{
     CudaMemoryPool, DeviceBuffer, GpuFloatBuffer, POOL_BUCKET_ALIGNMENT, PinnedHostBuffer,

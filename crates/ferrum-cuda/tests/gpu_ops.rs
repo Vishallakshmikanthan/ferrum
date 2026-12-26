@@ -1099,3 +1099,337 @@ fn p05_paged_kv_and_attention_match_contiguous_across_permutations_and_partial_b
         "copy_block must reject valid_tokens > block_size"
     );
 }
+
+#[test]
+fn p06_ragged_batched_paged_attention_matches_single_seq_across_mixed_prefill_and_decode() {
+    use ferrum_cuda::RaggedPagedKvMeta;
+
+    let ctx = require_live_gpu_ctx();
+    let stream = ctx.create_stream().expect("create stream");
+    let kernels = CudaKernels::load(Arc::clone(&ctx)).expect("load CUBIN kernels");
+
+    // 4 heterogeneous active sequences sharing one physical paged pool (block_size = 16):
+    //   Seq 0: first prefill chunk (start_pos = 0, s_q = 19) -> crosses block boundary
+    //   Seq 1: second prefill chunk (start_pos = 20, s_q = 11) -> suffix prefill with prior blocks
+    //   Seq 2: short decode (start_pos = 7, s_q = 1) -> partial first block
+    //   Seq 3: multi-tile (>256!) decode (start_pos = 269, s_q = 1) -> 17 blocks + partial last block
+    let h_q = 14usize;
+    let h_kv = 2usize;
+    let head_dim = 64usize;
+    let block_size = 16usize;
+    let seq_specs: &[(usize, usize)] = &[(0, 19), (20, 11), (7, 1), (269, 1)];
+    let total_tokens: usize = seq_specs.iter().map(|&(_, sq)| sq).sum();
+
+    let mut seed: u64 = 0x5066_0601_BA7C_4000;
+    let mut next_u64 = || -> u64 {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    // Assign non-overlapping randomly permuted physical blocks to all 4 sequences.
+    let block_counts: Vec<usize> = seq_specs
+        .iter()
+        .map(|&(sp, sq)| (sp + sq).div_ceil(block_size))
+        .collect();
+    let needed_blocks: usize = block_counts.iter().sum();
+    let num_pool_blocks = needed_blocks + 13;
+    let mut perm: Vec<u32> = (0..num_pool_blocks as u32).collect();
+    for i in (1..perm.len()).rev() {
+        let j = (next_u64() as usize) % (i + 1);
+        perm.swap(i, j);
+    }
+
+    let mut seq_block_tables: Vec<Vec<u32>> = Vec::new();
+    let mut cursor = 0usize;
+    for &cnt in &block_counts {
+        seq_block_tables.push(perm[cursor..cursor + cnt].to_vec());
+        cursor += cnt;
+    }
+
+    // Build CSR metadata for the ragged batch.
+    let mut flat_bt = Vec::new();
+    let mut bt_offsets = Vec::new();
+    let mut bt_lens = Vec::new();
+    let mut token_seq_ids = Vec::with_capacity(total_tokens);
+    let mut token_positions = Vec::with_capacity(total_tokens);
+    for (seq_i, (&(sp, sq), bt)) in seq_specs.iter().zip(seq_block_tables.iter()).enumerate() {
+        bt_offsets.push(flat_bt.len() as u32);
+        bt_lens.push(bt.len() as u32);
+        flat_bt.extend_from_slice(bt);
+        for off in 0..sq {
+            token_seq_ids.push(seq_i as u32);
+            token_positions.push((sp + off) as u32);
+        }
+    }
+
+    let d_token_seq_ids =
+        DeviceBuffer::from_host_slice(Arc::clone(&ctx), &token_seq_ids, &stream).expect("seq_ids");
+    let d_token_positions =
+        DeviceBuffer::from_host_slice(Arc::clone(&ctx), &token_positions, &stream).expect("pos");
+    let d_flat_bt =
+        DeviceBuffer::from_host_slice(Arc::clone(&ctx), &flat_bt, &stream).expect("flat_bt");
+    let d_bt_offsets =
+        DeviceBuffer::from_host_slice(Arc::clone(&ctx), &bt_offsets, &stream).expect("bt_off");
+    let d_bt_lens =
+        DeviceBuffer::from_host_slice(Arc::clone(&ctx), &bt_lens, &stream).expect("bt_len");
+    let meta = RaggedPagedKvMeta {
+        token_seq_ids: &d_token_seq_ids,
+        token_positions: &d_token_positions,
+        flat_block_tables: &d_flat_bt,
+        bt_offsets: &d_bt_offsets,
+        bt_lens: &d_bt_lens,
+    };
+
+    for (dtype, atol, rtol) in [
+        (DType::F32, 1e-5_f32, 1e-5_f32),
+        (DType::F16, 2e-3_f32, 2e-3_f32),
+        (DType::Bf16, 5e-3_f32, 5e-3_f32),
+    ] {
+        // Pre-poison both reference and ragged physical pools with 999.0 to catch any partial-block leak!
+        let pool_elems = num_pool_blocks * h_kv * block_size * head_dim;
+        let poison = vec![999.0_f32; pool_elems];
+        let mut ref_k_pool =
+            GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &poison, &stream)
+                .expect("ref_k");
+        let mut ref_v_pool =
+            GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &poison, &stream)
+                .expect("ref_v");
+        let mut rag_k_pool =
+            GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &poison, &stream)
+                .expect("rag_k");
+        let mut rag_v_pool =
+            GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &poison, &stream)
+                .expect("rag_v");
+
+        // Packed Q, K_new, V_new in [H, total_tokens, D] layout for the ragged pass.
+        let mut q_packed = vec![0.0_f32; h_q * total_tokens * head_dim];
+        let mut k_new_packed = vec![0.0_f32; h_kv * total_tokens * head_dim];
+        let mut v_new_packed = vec![0.0_f32; h_kv * total_tokens * head_dim];
+        let mut expected_out_packed = vec![0.0_f32; total_tokens * h_q * head_dim];
+
+        let mut tok_cursor = 0usize;
+        for (seq_i, (&(sp, sq), bt)) in seq_specs.iter().zip(seq_block_tables.iter()).enumerate() {
+            let d_bt =
+                DeviceBuffer::from_host_slice(Arc::clone(&ctx), bt, &stream).expect("seq bt");
+            // Populate prior KV prefix [0..sp] into BOTH pools.
+            if sp > 0 {
+                let k_pre: Vec<f32> = (0..h_kv * sp * head_dim)
+                    .map(|i| (((i + seq_i * 97) as f32) * 0.021).sin() * 0.35)
+                    .collect();
+                let v_pre: Vec<f32> = (0..h_kv * sp * head_dim)
+                    .map(|i| (((i + seq_i * 53) as f32) * 0.017).cos() * 0.45)
+                    .collect();
+                let dk = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &k_pre, &stream)
+                    .expect("dk pre");
+                let dv = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &v_pre, &stream)
+                    .expect("dv pre");
+                kernels
+                    .paged_kv_write(
+                        &dk,
+                        &dv,
+                        &mut ref_k_pool,
+                        &mut ref_v_pool,
+                        &d_bt,
+                        h_kv,
+                        sp,
+                        head_dim,
+                        block_size,
+                        num_pool_blocks,
+                        0,
+                        &stream,
+                    )
+                    .expect("ref pre write");
+                kernels
+                    .paged_kv_write(
+                        &dk,
+                        &dv,
+                        &mut rag_k_pool,
+                        &mut rag_v_pool,
+                        &d_bt,
+                        h_kv,
+                        sp,
+                        head_dim,
+                        block_size,
+                        num_pool_blocks,
+                        0,
+                        &stream,
+                    )
+                    .expect("rag pre write");
+            }
+
+            // Generate step Q, K_new, V_new for this sequence and run single-seq reference.
+            let q_seq: Vec<f32> = (0..h_q * sq * head_dim)
+                .map(|i| (((i + seq_i * 131) as f32) * 0.031).sin() * 0.4)
+                .collect();
+            let k_seq: Vec<f32> = (0..h_kv * sq * head_dim)
+                .map(|i| (((i + seq_i * 71) as f32) * 0.029).cos() * 0.4)
+                .collect();
+            let v_seq: Vec<f32> = (0..h_kv * sq * head_dim)
+                .map(|i| (((i + seq_i * 41) as f32) * 0.019).sin() * 0.5)
+                .collect();
+
+            // Pack into [H, total_tokens, D]
+            for h in 0..h_q {
+                for s in 0..sq {
+                    let src = (h * sq + s) * head_dim;
+                    let dst = (h * total_tokens + (tok_cursor + s)) * head_dim;
+                    q_packed[dst..dst + head_dim].copy_from_slice(&q_seq[src..src + head_dim]);
+                }
+            }
+            for h in 0..h_kv {
+                for s in 0..sq {
+                    let src = (h * sq + s) * head_dim;
+                    let dst = (h * total_tokens + (tok_cursor + s)) * head_dim;
+                    k_new_packed[dst..dst + head_dim].copy_from_slice(&k_seq[src..src + head_dim]);
+                    v_new_packed[dst..dst + head_dim].copy_from_slice(&v_seq[src..src + head_dim]);
+                }
+            }
+
+            let dq = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &q_seq, &stream)
+                .expect("dq seq");
+            let dk = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &k_seq, &stream)
+                .expect("dk seq");
+            let dv = GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &v_seq, &stream)
+                .expect("dv seq");
+            kernels
+                .paged_kv_write(
+                    &dk,
+                    &dv,
+                    &mut ref_k_pool,
+                    &mut ref_v_pool,
+                    &d_bt,
+                    h_kv,
+                    sq,
+                    head_dim,
+                    block_size,
+                    num_pool_blocks,
+                    sp,
+                    &stream,
+                )
+                .expect("ref step write");
+
+            let mut d_ref_out =
+                GpuFloatBuffer::alloc_zeros(Arc::clone(&ctx), dtype, sq * h_q * head_dim, &stream)
+                    .expect("ref out");
+            kernels
+                .paged_gqa_attention(
+                    &dq,
+                    &ref_k_pool,
+                    &ref_v_pool,
+                    &d_bt,
+                    &mut d_ref_out,
+                    h_q,
+                    h_kv,
+                    sq,
+                    head_dim,
+                    block_size,
+                    num_pool_blocks,
+                    sp,
+                    &stream,
+                )
+                .expect("ref attn");
+            let ref_host = d_ref_out.copy_to_host_f32(&stream).expect("D2H ref");
+            expected_out_packed[tok_cursor * h_q * head_dim..(tok_cursor + sq) * h_q * head_dim]
+                .copy_from_slice(&ref_host);
+            tok_cursor += sq;
+        }
+
+        // Execute ONE ragged batched KV write + ONE ragged batched paged GQA attention!
+        let d_q_packed =
+            GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &q_packed, &stream)
+                .expect("d_q_packed");
+        let d_k_packed =
+            GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &k_new_packed, &stream)
+                .expect("d_k_packed");
+        let d_v_packed =
+            GpuFloatBuffer::from_f32_slice(Arc::clone(&ctx), dtype, &v_new_packed, &stream)
+                .expect("d_v_packed");
+        kernels
+            .paged_kv_write_ragged(
+                &d_k_packed,
+                &d_v_packed,
+                &mut rag_k_pool,
+                &mut rag_v_pool,
+                meta,
+                h_kv,
+                total_tokens,
+                head_dim,
+                block_size,
+                num_pool_blocks,
+                &stream,
+            )
+            .expect("ragged write");
+
+        let mut d_rag_out = GpuFloatBuffer::alloc_zeros(
+            Arc::clone(&ctx),
+            dtype,
+            total_tokens * h_q * head_dim,
+            &stream,
+        )
+        .expect("d_rag_out");
+        kernels
+            .paged_gqa_attention_ragged(
+                &d_q_packed,
+                &rag_k_pool,
+                &rag_v_pool,
+                meta,
+                &mut d_rag_out,
+                h_q,
+                h_kv,
+                total_tokens,
+                head_dim,
+                block_size,
+                num_pool_blocks,
+                &stream,
+            )
+            .expect("ragged attn");
+
+        let got_rag = d_rag_out.copy_to_host_f32(&stream).expect("D2H rag");
+        assert_gpu_close(
+            &format!("p06_ragged_mixed_batch_{dtype}"),
+            &got_rag,
+            &expected_out_packed,
+            atol,
+            rtol,
+        );
+
+        // Verify selective `gather_rows` picks exact last-token rows `[18, 29, 30, 31]`.
+        let gather_indices = [18u32, 29, 30, 31];
+        let cols = h_q * head_dim;
+        let d_idx = DeviceBuffer::from_host_slice(Arc::clone(&ctx), &gather_indices, &stream)
+            .expect("d_idx");
+        let mut d_gathered = GpuFloatBuffer::alloc_zeros(
+            Arc::clone(&ctx),
+            dtype,
+            gather_indices.len() * cols,
+            &stream,
+        )
+        .expect("d_gathered");
+        kernels
+            .gather_rows(
+                &d_rag_out,
+                &d_idx,
+                &mut d_gathered,
+                total_tokens,
+                cols,
+                &stream,
+            )
+            .expect("gather_rows");
+        let got_gathered = d_gathered.copy_to_host_f32(&stream).expect("D2H gather");
+        let mut exp_gathered = Vec::with_capacity(gather_indices.len() * cols);
+        for &row in &gather_indices {
+            let r = row as usize;
+            exp_gathered.extend_from_slice(&expected_out_packed[r * cols..(r + 1) * cols]);
+        }
+        assert_gpu_close(
+            &format!("p06_gather_rows_{dtype}"),
+            &got_gathered,
+            &exp_gathered,
+            atol,
+            rtol,
+        );
+    }
+}

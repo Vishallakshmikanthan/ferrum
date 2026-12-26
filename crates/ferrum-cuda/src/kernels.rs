@@ -89,6 +89,27 @@ pub struct CudaKernels {
     fn_paged_kv_write: TypedKernelTriple,
     fn_paged_kv_copy_block: TypedKernelTriple,
     fn_paged_gqa_attention: TypedKernelTriple,
+
+    // P06 typed FP32/FP16/BF16 Ragged Batched Paged KV & Gather kernels
+    fn_paged_kv_write_ragged: TypedKernelTriple,
+    fn_paged_gqa_attention_ragged: TypedKernelTriple,
+    fn_gather_rows: TypedKernelTriple,
+}
+
+/// GPU CSR metadata describing a packed ragged batch across `num_seqs` active sequences
+/// (`total_tokens` flattened tokens with zero padding).
+#[derive(Debug, Clone, Copy)]
+pub struct RaggedPagedKvMeta<'a> {
+    /// Per-token sequence index (`[total_tokens]`, each `< num_seqs`).
+    pub token_seq_ids: &'a DeviceBuffer<u32>,
+    /// Per-token logical sequence position (`[total_tokens]`; causal `attended_len = pos + 1`).
+    pub token_positions: &'a DeviceBuffer<u32>,
+    /// CSR-packed physical block IDs across all active sequences.
+    pub flat_block_tables: &'a DeviceBuffer<u32>,
+    /// Starting offset into `flat_block_tables` for each sequence (`[num_seqs]`).
+    pub bt_offsets: &'a DeviceBuffer<u32>,
+    /// Logical block count for each sequence (`[num_seqs]`).
+    pub bt_lens: &'a DeviceBuffer<u32>,
 }
 
 // SAFETY: `CUmodule` and `CUfunction` handles belong to `self.ctx` and are immutable
@@ -224,6 +245,30 @@ impl CudaKernels {
                 f16_fn: lookup(mod_paged_attention, c"ferrum_paged_gqa_attention_f16")?,
                 bf16_fn: lookup(mod_paged_attention, c"ferrum_paged_gqa_attention_bf16")?,
             };
+            let fn_paged_kv_write_ragged = TypedKernelTriple {
+                f32_fn: lookup(mod_paged_attention, c"ferrum_paged_kv_write_ragged_f32")?,
+                f16_fn: lookup(mod_paged_attention, c"ferrum_paged_kv_write_ragged_f16")?,
+                bf16_fn: lookup(mod_paged_attention, c"ferrum_paged_kv_write_ragged_bf16")?,
+            };
+            let fn_paged_gqa_attention_ragged = TypedKernelTriple {
+                f32_fn: lookup(
+                    mod_paged_attention,
+                    c"ferrum_paged_gqa_attention_ragged_f32",
+                )?,
+                f16_fn: lookup(
+                    mod_paged_attention,
+                    c"ferrum_paged_gqa_attention_ragged_f16",
+                )?,
+                bf16_fn: lookup(
+                    mod_paged_attention,
+                    c"ferrum_paged_gqa_attention_ragged_bf16",
+                )?,
+            };
+            let fn_gather_rows = TypedKernelTriple {
+                f32_fn: lookup(mod_paged_attention, c"ferrum_gather_rows_f32")?,
+                f16_fn: lookup(mod_paged_attention, c"ferrum_gather_rows_f16")?,
+                bf16_fn: lookup(mod_paged_attention, c"ferrum_gather_rows_bf16")?,
+            };
 
             Ok(Self {
                 ctx,
@@ -252,6 +297,9 @@ impl CudaKernels {
                 fn_paged_kv_write,
                 fn_paged_kv_copy_block,
                 fn_paged_gqa_attention,
+                fn_paged_kv_write_ragged,
+                fn_paged_gqa_attention_ragged,
+                fn_gather_rows,
             })
         }
     }
@@ -1726,6 +1774,339 @@ impl CudaKernels {
             )
         }
     }
+
+    // -----------------------------------------------------------------------
+    // P06 typed FP32 / FP16 / BF16 Ragged Batched Paged KV & Gather kernels
+    // -----------------------------------------------------------------------
+
+    /// Scatters packed `k_src, v_src` (`[H_kv, total_tokens, head_dim]`) across `num_seqs`
+    /// variable-length active sequences into physical paged pools via CSR [`RaggedPagedKvMeta`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_kv_write_ragged(
+        &self,
+        k_src: &GpuFloatBuffer,
+        v_src: &GpuFloatBuffer,
+        k_pool: &mut GpuFloatBuffer,
+        v_pool: &mut GpuFloatBuffer,
+        meta: RaggedPagedKvMeta<'_>,
+        num_kv_heads: usize,
+        total_tokens: usize,
+        head_dim: usize,
+        block_size: usize,
+        num_pool_blocks: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(k_src, &[v_src, k_pool, v_pool])?;
+        if num_kv_heads == 0 || head_dim == 0 || block_size == 0 || num_pool_blocks == 0 {
+            return Err(FerrumError::InvalidShape {
+                message: "paged_kv_write_ragged requires positive pool and head dimensions"
+                    .to_string(),
+            });
+        }
+        let num_seqs = validate_ragged_meta(&meta, total_tokens)?;
+        let src_total = num_kv_heads
+            .checked_mul(total_tokens)
+            .and_then(|v| v.checked_mul(head_dim))
+            .ok_or(FerrumError::Overflow {
+                context: "paged_kv_write_ragged src elements",
+            })?;
+        let pool_total = num_pool_blocks
+            .checked_mul(num_kv_heads)
+            .and_then(|v| v.checked_mul(block_size))
+            .and_then(|v| v.checked_mul(head_dim))
+            .ok_or(FerrumError::Overflow {
+                context: "paged_kv_write_ragged pool elements",
+            })?;
+        if k_src.len() != src_total
+            || v_src.len() != src_total
+            || k_pool.len() != pool_total
+            || v_pool.len() != pool_total
+        {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "paged_kv_write_ragged buffer mismatch: expected src={src_total}, pool={pool_total}; got k_src={}, v_src={}, k_pool={}, v_pool={}",
+                    k_src.len(),
+                    v_src.len(),
+                    k_pool.len(),
+                    v_pool.len()
+                ),
+            });
+        }
+        if src_total == 0 {
+            return Ok(());
+        }
+
+        let func = self.fn_paged_kv_write_ragged.select(dtype)?;
+        let grid_x = checked_grid_1d(src_total, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
+
+        let mut ks_ptr = k_src.device_ptr();
+        let mut vs_ptr = v_src.device_ptr();
+        let mut kp_ptr = k_pool.device_ptr();
+        let mut vp_ptr = v_pool.device_ptr();
+        let mut seq_ptr = meta.token_seq_ids.device_ptr();
+        let mut pos_ptr = meta.token_positions.device_ptr();
+        let mut bt_ptr = meta.flat_block_tables.device_ptr();
+        let mut off_ptr = meta.bt_offsets.device_ptr();
+        let mut len_ptr = meta.bt_lens.device_ptr();
+        let mut hkv_u64 = num_kv_heads as u64;
+        let mut tt_u64 = total_tokens as u64;
+        let mut d_u64 = head_dim as u64;
+        let mut bs_u64 = block_size as u64;
+        let mut nb_u64 = num_pool_blocks as u64;
+        let mut ns_u64 = num_seqs as u64;
+        let mut total_bt_u64 = meta.flat_block_tables.len() as u64;
+        let mut params: [*mut c_void; 16] = [
+            std::ptr::from_mut(&mut ks_ptr).cast(),
+            std::ptr::from_mut(&mut vs_ptr).cast(),
+            std::ptr::from_mut(&mut kp_ptr).cast(),
+            std::ptr::from_mut(&mut vp_ptr).cast(),
+            std::ptr::from_mut(&mut seq_ptr).cast(),
+            std::ptr::from_mut(&mut pos_ptr).cast(),
+            std::ptr::from_mut(&mut bt_ptr).cast(),
+            std::ptr::from_mut(&mut off_ptr).cast(),
+            std::ptr::from_mut(&mut len_ptr).cast(),
+            std::ptr::from_mut(&mut hkv_u64).cast(),
+            std::ptr::from_mut(&mut tt_u64).cast(),
+            std::ptr::from_mut(&mut d_u64).cast(),
+            std::ptr::from_mut(&mut bs_u64).cast(),
+            std::ptr::from_mut(&mut nb_u64).cast(),
+            std::ptr::from_mut(&mut ns_u64).cast(),
+            std::ptr::from_mut(&mut total_bt_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_paged_kv_write_ragged_{f32,f16,bf16}` in
+        // `kernels/cuda/paged_attention.cu`. Buffer sizes, CSR array lengths, and grid limits
+        // are validated above; per-index bounds are also guarded inside the kernel.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Tiled online-softmax ragged batched paged causal GQA attention across `num_seqs`
+    /// variable-length active sequences (mixed chunked prefill & decode) in one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_gqa_attention_ragged(
+        &self,
+        q: &GpuFloatBuffer,
+        k_pool: &GpuFloatBuffer,
+        v_pool: &GpuFloatBuffer,
+        meta: RaggedPagedKvMeta<'_>,
+        out: &mut GpuFloatBuffer,
+        h_q: usize,
+        h_kv: usize,
+        total_tokens: usize,
+        head_dim: usize,
+        block_size: usize,
+        num_pool_blocks: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(q, &[k_pool, v_pool, out])?;
+        if h_q == 0 || h_kv == 0 || !h_q.is_multiple_of(h_kv) {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "paged_gqa_attention_ragged invalid GQA head counts: h_q={h_q}, h_kv={h_kv}"
+                ),
+            });
+        }
+        if head_dim == 0 || block_size == 0 || num_pool_blocks == 0 {
+            return Err(FerrumError::InvalidShape {
+                message: "paged_gqa_attention_ragged requires positive head_dim, block_size, num_pool_blocks".to_string(),
+            });
+        }
+        let num_seqs = validate_ragged_meta(&meta, total_tokens)?;
+        let q_expected = h_q
+            .checked_mul(total_tokens)
+            .and_then(|v| v.checked_mul(head_dim))
+            .ok_or(FerrumError::Overflow {
+                context: "paged_gqa_attention_ragged Q elements",
+            })?;
+        let pool_expected = num_pool_blocks
+            .checked_mul(h_kv)
+            .and_then(|v| v.checked_mul(block_size))
+            .and_then(|v| v.checked_mul(head_dim))
+            .ok_or(FerrumError::Overflow {
+                context: "paged_gqa_attention_ragged pool elements",
+            })?;
+        if q.len() != q_expected
+            || out.len() != q_expected
+            || k_pool.len() != pool_expected
+            || v_pool.len() != pool_expected
+        {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "paged_gqa_attention_ragged buffer mismatch: expected q/out={q_expected}, pool={pool_expected}; got q={}, out={}, k_pool={}, v_pool={}",
+                    q.len(),
+                    out.len(),
+                    k_pool.len(),
+                    v_pool.len()
+                ),
+            });
+        }
+        if total_tokens == 0 {
+            return Ok(());
+        }
+
+        let dyn_smem_usize = head_dim
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or(FerrumError::Overflow {
+                context: "paged_gqa_attention_ragged dynamic shared memory",
+            })?;
+        let dyn_smem = u32::try_from(dyn_smem_usize).map_err(|_| FerrumError::Overflow {
+            context: "paged_gqa_attention_ragged dynamic shared memory u32",
+        })?;
+        let total_smem = dyn_smem
+            .checked_add(PAGED_ATTENTION_STATIC_SMEM_BYTES)
+            .ok_or(FerrumError::Overflow {
+                context: "paged_gqa_attention_ragged total shared memory",
+            })?;
+        if total_smem > self.ctx.max_shared_memory_per_block() {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "paged_gqa_attention_ragged requires {total_smem} B shared memory, exceeding device limit {} B",
+                    self.ctx.max_shared_memory_per_block()
+                ),
+            });
+        }
+
+        let grid_x = checked_rows_grid(total_tokens, self.ctx.max_grid_dim_x())?;
+        let grid_y = u32::try_from(h_q).map_err(|_| FerrumError::Overflow {
+            context: "paged_gqa_attention_ragged grid_y",
+        })?;
+        if grid_y > self.ctx.max_grid_dim_y() {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "h_q ({grid_y}) exceeds device MAX_GRID_DIM_Y ({})",
+                    self.ctx.max_grid_dim_y()
+                ),
+            });
+        }
+
+        let func = self.fn_paged_gqa_attention_ragged.select(dtype)?;
+        let mut q_ptr = q.device_ptr();
+        let mut kp_ptr = k_pool.device_ptr();
+        let mut vp_ptr = v_pool.device_ptr();
+        let mut seq_ptr = meta.token_seq_ids.device_ptr();
+        let mut pos_ptr = meta.token_positions.device_ptr();
+        let mut bt_ptr = meta.flat_block_tables.device_ptr();
+        let mut off_ptr = meta.bt_offsets.device_ptr();
+        let mut len_ptr = meta.bt_lens.device_ptr();
+        let mut out_ptr = out.device_ptr();
+        let mut hq_u64 = h_q as u64;
+        let mut hkv_u64 = h_kv as u64;
+        let mut tt_u64 = total_tokens as u64;
+        let mut d_u64 = head_dim as u64;
+        let mut bs_u64 = block_size as u64;
+        let mut nb_u64 = num_pool_blocks as u64;
+        let mut ns_u64 = num_seqs as u64;
+        let mut total_bt_u64 = meta.flat_block_tables.len() as u64;
+        let mut params: [*mut c_void; 17] = [
+            std::ptr::from_mut(&mut q_ptr).cast(),
+            std::ptr::from_mut(&mut kp_ptr).cast(),
+            std::ptr::from_mut(&mut vp_ptr).cast(),
+            std::ptr::from_mut(&mut seq_ptr).cast(),
+            std::ptr::from_mut(&mut pos_ptr).cast(),
+            std::ptr::from_mut(&mut bt_ptr).cast(),
+            std::ptr::from_mut(&mut off_ptr).cast(),
+            std::ptr::from_mut(&mut len_ptr).cast(),
+            std::ptr::from_mut(&mut out_ptr).cast(),
+            std::ptr::from_mut(&mut hq_u64).cast(),
+            std::ptr::from_mut(&mut hkv_u64).cast(),
+            std::ptr::from_mut(&mut tt_u64).cast(),
+            std::ptr::from_mut(&mut d_u64).cast(),
+            std::ptr::from_mut(&mut bs_u64).cast(),
+            std::ptr::from_mut(&mut nb_u64).cast(),
+            std::ptr::from_mut(&mut ns_u64).cast(),
+            std::ptr::from_mut(&mut total_bt_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_paged_gqa_attention_ragged_{f32,f16,bf16}` in
+        // `kernels/cuda/paged_attention.cu`. Shared memory, grid limits, GQA divisibility,
+        // and CSR array lengths are validated above.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, grid_y, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                dyn_smem,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Gathers `row_indices.len()` rows out of `src[total_rows, cols]` into `dst[num_indices, cols]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_rows(
+        &self,
+        src: &GpuFloatBuffer,
+        row_indices: &DeviceBuffer<u32>,
+        dst: &mut GpuFloatBuffer,
+        total_rows: usize,
+        cols: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dtype = require_matching_dtype(src, &[dst])?;
+        let num_indices = row_indices.len();
+        let expected_src = total_rows.checked_mul(cols).ok_or(FerrumError::Overflow {
+            context: "gather_rows src elements",
+        })?;
+        let expected_dst = num_indices.checked_mul(cols).ok_or(FerrumError::Overflow {
+            context: "gather_rows dst elements",
+        })?;
+        if src.len() != expected_src || dst.len() != expected_dst {
+            return Err(FerrumError::InvalidShape {
+                message: format!(
+                    "gather_rows buffer mismatch: expected src={expected_src}, dst={expected_dst}; got src={}, dst={}",
+                    src.len(),
+                    dst.len()
+                ),
+            });
+        }
+        if expected_dst == 0 {
+            return Ok(());
+        }
+
+        let func = self.fn_gather_rows.select(dtype)?;
+        let grid_x = checked_grid_1d(expected_dst, DEFAULT_BLOCK_SIZE, self.ctx.max_grid_dim_x())?;
+        let mut src_ptr = src.device_ptr();
+        let mut idx_ptr = row_indices.device_ptr();
+        let mut dst_ptr = dst.device_ptr();
+        let mut total_rows_u64 = total_rows as u64;
+        let mut num_indices_u64 = num_indices as u64;
+        let mut cols_u64 = cols as u64;
+        let mut params: [*mut c_void; 6] = [
+            std::ptr::from_mut(&mut src_ptr).cast(),
+            std::ptr::from_mut(&mut idx_ptr).cast(),
+            std::ptr::from_mut(&mut dst_ptr).cast(),
+            std::ptr::from_mut(&mut total_rows_u64).cast(),
+            std::ptr::from_mut(&mut num_indices_u64).cast(),
+            std::ptr::from_mut(&mut cols_u64).cast(),
+        ];
+
+        self.ctx.make_current()?;
+        // SAFETY: Parameter layout matches `ferrum_gather_rows_{f32,f16,bf16}` in
+        // `kernels/cuda/paged_attention.cu`. Buffer lengths and grid dimensions are validated above.
+        unsafe {
+            self.ctx.api().launch_kernel(
+                func,
+                [grid_x, 1, 1],
+                [DEFAULT_BLOCK_SIZE, 1, 1],
+                0,
+                stream.raw(),
+                &mut params,
+            )
+        }
+    }
 }
 
 impl Drop for CudaKernels {
@@ -1743,6 +2124,34 @@ impl Drop for CudaKernels {
         // SAFETY: Module owned by `self` and context is synchronized.
         let _ = unsafe { self.ctx.api().module_unload(self.mod_elementwise) };
     }
+}
+
+fn validate_ragged_meta(meta: &RaggedPagedKvMeta<'_>, total_tokens: usize) -> Result<usize> {
+    if meta.token_seq_ids.len() != total_tokens || meta.token_positions.len() != total_tokens {
+        return Err(FerrumError::InvalidShape {
+            message: format!(
+                "ragged metadata token array mismatch: total_tokens={total_tokens}, token_seq_ids={}, token_positions={}",
+                meta.token_seq_ids.len(),
+                meta.token_positions.len()
+            ),
+        });
+    }
+    let num_seqs = meta.bt_offsets.len();
+    if meta.bt_lens.len() != num_seqs {
+        return Err(FerrumError::InvalidShape {
+            message: format!(
+                "ragged metadata CSR length mismatch: bt_offsets={num_seqs}, bt_lens={}",
+                meta.bt_lens.len()
+            ),
+        });
+    }
+    if total_tokens > 0 && (num_seqs == 0 || meta.flat_block_tables.is_empty()) {
+        return Err(FerrumError::InvalidShape {
+            message: "ragged batch with tokens requires non-empty bt_offsets and flat_block_tables"
+                .to_string(),
+        });
+    }
+    Ok(num_seqs)
 }
 
 fn require_matching_dtype(first: &GpuFloatBuffer, rest: &[&GpuFloatBuffer]) -> Result<DType> {
