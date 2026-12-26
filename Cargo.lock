@@ -627,6 +627,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrum-scheduler"
+version = "0.1.0"
+dependencies = [
+ "ferrum-core",
+ "ferrum-cuda",
+ "ferrum-engine",
+ "ferrum-kv",
+ "ferrum-model",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ferrum-server"
 version = "0.1.0"
 dependencies = [
@@ -635,6 +648,7 @@ dependencies = [
  "ferrum-engine",
  "ferrum-kv",
  "ferrum-model",
+ "ferrum-scheduler",
  "futures-util",
  "reqwest",
  "serde",

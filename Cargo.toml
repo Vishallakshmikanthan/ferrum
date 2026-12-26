@@ -7,6 +7,7 @@ members = [
     "crates/ferrum-model",
     "crates/ferrum-kv",
     "crates/ferrum-engine",
+    "crates/ferrum-scheduler",
     "crates/ferrum-server",
     "crates/ferrum-cli",
 ]
@@ -42,6 +43,7 @@ ferrum-cuda = { path = "crates/ferrum-cuda" }
 ferrum-model = { path = "crates/ferrum-model" }
 ferrum-kv = { path = "crates/ferrum-kv" }
 ferrum-engine = { path = "crates/ferrum-engine" }
+ferrum-scheduler = { path = "crates/ferrum-scheduler" }
 ferrum-server = { path = "crates/ferrum-server" }
 
 [workspace.lints.rust]
