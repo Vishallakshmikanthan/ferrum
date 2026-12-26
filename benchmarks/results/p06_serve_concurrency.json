@@ -1,0 +1,369 @@
+{
+  "target_url": "http://127.0.0.1:18083",
+  "model": "ferrum-local",
+  "stream": true,
+  "max_tokens": 32,
+  "requests_per_level": 8,
+  "levels": [
+    {
+      "concurrency": 1,
+      "total_requests": 8,
+      "succeeded": 8,
+      "failed": 0,
+      "error_rate": 0.0,
+      "wall_duration_secs": 2.3032249,
+      "ttft_p50_ms": 9.4716,
+      "ttft_p95_ms": 106.6946,
+      "e2e_p50_ms": 278.7776,
+      "e2e_p95_ms": 402.2767,
+      "e2e_p99_ms": 402.2767,
+      "tpot_p50_ms": 8.704870967741936,
+      "total_output_units": 256,
+      "aggregate_output_units_per_sec": 111.14850312707196,
+      "samples": [
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 106.6946,
+          "e2e_ms": 402.2767,
+          "tpot_ms": 9.534906451612905,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 9.3793,
+          "e2e_ms": 275.8107,
+          "tpot_ms": 8.59456129032258,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 8.9266,
+          "e2e_ms": 278.7776,
+          "tpot_ms": 8.704870967741936,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 9.527000000000001,
+          "e2e_ms": 280.2684,
+          "tpot_ms": 8.733593548387097,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 9.8428,
+          "e2e_ms": 284.0032,
+          "tpot_ms": 8.84388387096774,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 9.4716,
+          "e2e_ms": 278.3057,
+          "tpot_ms": 8.672067741935484,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 9.1251,
+          "e2e_ms": 260.341,
+          "tpot_ms": 8.103738709677419,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 7.6651,
+          "e2e_ms": 242.9161,
+          "tpot_ms": 7.588741935483871,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        }
+      ]
+    },
+    {
+      "concurrency": 2,
+      "total_requests": 8,
+      "succeeded": 8,
+      "failed": 0,
+      "error_rate": 0.0,
+      "wall_duration_secs": 1.1680655,
+      "ttft_p50_ms": 17.9504,
+      "ttft_p95_ms": 18.5208,
+      "e2e_p50_ms": 296.17199999999997,
+      "e2e_p95_ms": 296.8695,
+      "e2e_p99_ms": 296.8695,
+      "tpot_p50_ms": 8.97303870967742,
+      "total_output_units": 256,
+      "aggregate_output_units_per_sec": 219.1657916443898,
+      "samples": [
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 7.8325,
+          "e2e_ms": 270.678,
+          "tpot_ms": 8.478887096774194,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 16.2394,
+          "e2e_ms": 279.8428,
+          "tpot_ms": 8.503335483870968,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 17.6783,
+          "e2e_ms": 294.55989999999997,
+          "tpot_ms": 8.931664516129032,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 18.5208,
+          "e2e_ms": 294.7471,
+          "tpot_ms": 8.910525806451613,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 17.7363,
+          "e2e_ms": 296.17199999999997,
+          "tpot_ms": 8.981796774193548,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 18.1452,
+          "e2e_ms": 296.3094,
+          "tpot_ms": 8.97303870967742,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 17.9504,
+          "e2e_ms": 296.8695,
+          "tpot_ms": 8.997390322580646,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 18.379099999999998,
+          "e2e_ms": 296.8384,
+          "tpot_ms": 8.982558064516128,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        }
+      ]
+    },
+    {
+      "concurrency": 4,
+      "total_requests": 8,
+      "succeeded": 8,
+      "failed": 0,
+      "error_rate": 0.0,
+      "wall_duration_secs": 0.6727157,
+      "ttft_p50_ms": 22.5839,
+      "ttft_p95_ms": 25.017,
+      "e2e_p50_ms": 336.1901,
+      "e2e_p95_ms": 337.1597,
+      "e2e_p99_ms": 337.1597,
+      "tpot_p50_ms": 10.18077419354839,
+      "total_output_units": 256,
+      "aggregate_output_units_per_sec": 380.5470869789422,
+      "samples": [
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 10.2487,
+          "e2e_ms": 327.1618,
+          "tpot_ms": 10.223003225806453,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 10.182500000000001,
+          "e2e_ms": 327.0842,
+          "tpot_ms": 10.222635483870969,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 25.017,
+          "e2e_ms": 337.1597,
+          "tpot_ms": 10.06911935483871,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 24.9471,
+          "e2e_ms": 337.1043,
+          "tpot_ms": 10.069587096774194,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 20.5167,
+          "e2e_ms": 336.1901,
+          "tpot_ms": 10.183012903225805,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 20.5886,
+          "e2e_ms": 336.1926,
+          "tpot_ms": 10.18077419354839,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 22.594,
+          "e2e_ms": 335.3497,
+          "tpot_ms": 10.088893548387096,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 22.5839,
+          "e2e_ms": 335.3235,
+          "tpot_ms": 10.088374193548386,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        }
+      ]
+    },
+    {
+      "concurrency": 8,
+      "total_requests": 8,
+      "succeeded": 8,
+      "failed": 0,
+      "error_rate": 0.0,
+      "wall_duration_secs": 0.3891595,
+      "ttft_p50_ms": 27.3266,
+      "ttft_p95_ms": 27.3646,
+      "e2e_p50_ms": 378.7787,
+      "e2e_p95_ms": 389.1089,
+      "e2e_p99_ms": 389.1089,
+      "tpot_p50_ms": 12.116286206896552,
+      "total_output_units": 248,
+      "aggregate_output_units_per_sec": 637.270836250946,
+      "samples": [
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 9.209,
+          "e2e_ms": 378.7313,
+          "tpot_ms": 11.920074193548386,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 27.3629,
+          "e2e_ms": 378.7787,
+          "tpot_ms": 12.117786206896552,
+          "output_chunks_or_tokens": 30,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 27.3266,
+          "e2e_ms": 389.1089,
+          "tpot_ms": 11.670396774193549,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 27.3552,
+          "e2e_ms": 378.7655,
+          "tpot_ms": 12.117596551724136,
+          "output_chunks_or_tokens": 30,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 27.3646,
+          "e2e_ms": 378.7369,
+          "tpot_ms": 12.116286206896552,
+          "output_chunks_or_tokens": 30,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 27.2962,
+          "e2e_ms": 389.0587,
+          "tpot_ms": 11.66975806451613,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 27.302500000000002,
+          "e2e_ms": 389.01550000000003,
+          "tpot_ms": 11.668161290322582,
+          "output_chunks_or_tokens": 32,
+          "error": null
+        },
+        {
+          "status_code": 200,
+          "succeeded": true,
+          "ttft_ms": 27.235200000000003,
+          "e2e_ms": 378.6679,
+          "tpot_ms": 12.11836896551724,
+          "output_chunks_or_tokens": 30,
+          "error": null
+        }
+      ]
+    }
+  ]
+}
