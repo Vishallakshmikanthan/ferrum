@@ -1,0 +1,669 @@
+{
+  "model_repo": "Qwen/Qwen2.5-0.5B-Instruct",
+  "pinned_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "license": "Apache-2.0",
+  "transformers_version": "5.27.1",
+  "torch_version": "2.12.0.dev20260408+cu128",
+  "tokenization_parity": [
+    {
+      "name": "default_system_short",
+      "token_count": 36,
+      "exact_match": true,
+      "token_ids": [
+        151644,
+        8948,
+        198,
+        2610,
+        525,
+        1207,
+        16948,
+        11,
+        3465,
+        553,
+        54364,
+        14817,
+        13,
+        1446,
+        525,
+        264,
+        10950,
+        17847,
+        13,
+        151645,
+        198,
+        151644,
+        872,
+        198,
+        3838,
+        374,
+        279,
+        6722,
+        315,
+        9625,
+        30,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ]
+    },
+    {
+      "name": "custom_system_math",
+      "token_count": 29,
+      "exact_match": true,
+      "token_ids": [
+        151644,
+        8948,
+        198,
+        16141,
+        448,
+        264,
+        3175,
+        1372,
+        13,
+        151645,
+        198,
+        151644,
+        872,
+        198,
+        3838,
+        374,
+        220,
+        16,
+        22,
+        488,
+        220,
+        17,
+        20,
+        30,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ]
+    },
+    {
+      "name": "raw_short",
+      "token_count": 5,
+      "exact_match": true,
+      "token_ids": [
+        785,
+        6722,
+        315,
+        9625,
+        374
+      ]
+    },
+    {
+      "name": "raw_longer_technical",
+      "token_count": 30,
+      "exact_match": true,
+      "token_ids": [
+        641,
+        54809,
+        15473,
+        11,
+        264,
+        46320,
+        17167,
+        315,
+        220,
+        18,
+        17,
+        14564,
+        30220,
+        304,
+        5296,
+        9520,
+        389,
+        264,
+        44810,
+        58712,
+        40848,
+        269,
+        13,
+        576,
+        1887,
+        7428,
+        315,
+        6094,
+        4938,
+        374
+      ]
+    }
+  ],
+  "trace_prompt": "The capital of France is",
+  "trace_tokens": [
+    785,
+    6722,
+    315,
+    9625,
+    374
+  ],
+  "hf_f32_top5_tokens": [
+    12095,
+    32671,
+    510,
+    1447,
+    1304
+  ],
+  "hf_f32_top1_margin": 0.89765,
+  "trace_comparison": {
+    "cpu-f32": {
+      "device": "cpu-reference",
+      "weight_vram_bytes": null,
+      "top5_tokens": [
+        12095,
+        32671,
+        510,
+        1447,
+        1304
+      ],
+      "top1_matches_hf_f32": true,
+      "top5_matches_hf_f32": true,
+      "embedding_vs_hf_f32": {
+        "max_abs_diff": 1.2499999993420552e-09,
+        "mean_abs_diff": 1.5440880915706008e-10,
+        "cosine_sim": 0.9999999999999998
+      },
+      "layer0_vs_hf_f32": {
+        "max_abs_diff": 1.7771278381095712e-06,
+        "mean_abs_diff": 3.9386198186914707e-07,
+        "cosine_sim": 0.9999999999949177
+      },
+      "layer11_vs_hf_f32": {
+        "max_abs_diff": 8.069110866551488e-06,
+        "mean_abs_diff": 1.8886146743269927e-06,
+        "cosine_sim": 0.999999999989802
+      },
+      "layer23_vs_hf_f32": {
+        "max_abs_diff": 6.81626831058324e-05,
+        "mean_abs_diff": 1.1152786962267998e-05,
+        "cosine_sim": 0.9999999999779263
+      },
+      "final_norm_vs_hf_f32": {
+        "max_abs_diff": 0.0003966219482407496,
+        "mean_abs_diff": 3.760014232442691e-05,
+        "cosine_sim": 0.9999999999848004
+      },
+      "logits_vs_hf_f32": {
+        "max_abs_diff": 0.00010347366333007812,
+        "mean_abs_diff": 1.46476097645658e-05,
+        "cosine_sim": 0.9999999999881649
+      }
+    },
+    "cuda-f32": {
+      "device": "NVIDIA GeForce RTX 5070 Laptop GPU",
+      "weight_vram_bytes": 1976131072,
+      "top5_tokens": [
+        12095,
+        32671,
+        510,
+        1447,
+        1304
+      ],
+      "top1_matches_hf_f32": true,
+      "top5_matches_hf_f32": true,
+      "embedding_vs_hf_f32": {
+        "max_abs_diff": 1.2499999993420552e-09,
+        "mean_abs_diff": 1.5440880915706008e-10,
+        "cosine_sim": 0.9999999999999998
+      },
+      "layer0_vs_hf_f32": {
+        "max_abs_diff": 8.716156005839082e-06,
+        "mean_abs_diff": 3.883793026109717e-07,
+        "cosine_sim": 0.9999999999943814
+      },
+      "layer11_vs_hf_f32": {
+        "max_abs_diff": 3.848011627172188e-06,
+        "mean_abs_diff": 8.460505303469818e-07,
+        "cosine_sim": 0.9999999999978888
+      },
+      "layer23_vs_hf_f32": {
+        "max_abs_diff": 2.357578735345811e-05,
+        "mean_abs_diff": 4.657964877621673e-06,
+        "cosine_sim": 0.9999999999963957
+      },
+      "final_norm_vs_hf_f32": {
+        "max_abs_diff": 0.0001499910583495634,
+        "mean_abs_diff": 1.5335921264971565e-05,
+        "cosine_sim": 0.9999999999975681
+      },
+      "logits_vs_hf_f32": {
+        "max_abs_diff": 3.8623809814453125e-05,
+        "mean_abs_diff": 6.109243171485616e-06,
+        "cosine_sim": 0.9999999999979513
+      }
+    },
+    "cuda-bf16": {
+      "device": "NVIDIA GeForce RTX 5070 Laptop GPU",
+      "weight_vram_bytes": 988065536,
+      "top5_tokens": [
+        12095,
+        32671,
+        510,
+        1447,
+        1304
+      ],
+      "top1_matches_hf_f32": true,
+      "top5_matches_hf_f32": true,
+      "embedding_vs_hf_f32": {
+        "max_abs_diff": 1.2499999993420552e-09,
+        "mean_abs_diff": 1.5440880915706008e-10,
+        "cosine_sim": 0.9999999999999998
+      },
+      "layer0_vs_hf_f32": {
+        "max_abs_diff": 0.02198171615600586,
+        "mean_abs_diff": 0.0014646666610537067,
+        "cosine_sim": 0.9999145162158793
+      },
+      "layer11_vs_hf_f32": {
+        "max_abs_diff": 0.02763453625953677,
+        "mean_abs_diff": 0.0050512236842454854,
+        "cosine_sim": 0.9999219465652512
+      },
+      "layer23_vs_hf_f32": {
+        "max_abs_diff": 0.14251089096069336,
+        "mean_abs_diff": 0.029517236056291665,
+        "cosine_sim": 0.9998527130491726
+      },
+      "final_norm_vs_hf_f32": {
+        "max_abs_diff": 1.0933265686035156,
+        "mean_abs_diff": 0.09834601102601839,
+        "cosine_sim": 0.9998983399198428
+      },
+      "logits_vs_hf_f32": {
+        "max_abs_diff": 0.2613201141357422,
+        "mean_abs_diff": 0.03708642977173238,
+        "cosine_sim": 0.999924293246829
+      },
+      "layer23_vs_hf_bf16": {
+        "max_abs_diff": 0.25,
+        "mean_abs_diff": 0.023498807655691966,
+        "cosine_sim": 0.9998927674332966
+      },
+      "logits_vs_hf_bf16": {
+        "max_abs_diff": 0.25,
+        "mean_abs_diff": 0.03526767940364822,
+        "cosine_sim": 0.9999287425465428
+      }
+    },
+    "cuda-f16": {
+      "device": "NVIDIA GeForce RTX 5070 Laptop GPU",
+      "weight_vram_bytes": 988065536,
+      "top5_tokens": [
+        12095,
+        32671,
+        510,
+        1447,
+        1304
+      ],
+      "top1_matches_hf_f32": true,
+      "top5_matches_hf_f32": true,
+      "embedding_vs_hf_f32": {
+        "max_abs_diff": 2.980242980957031e-08,
+        "mean_abs_diff": 1.8767041629991715e-10,
+        "cosine_sim": 0.9999999999999969
+      },
+      "layer0_vs_hf_f32": {
+        "max_abs_diff": 0.0044036161560057074,
+        "mean_abs_diff": 0.00039438870451569445,
+        "cosine_sim": 0.9999946411069704
+      },
+      "layer11_vs_hf_f32": {
+        "max_abs_diff": 0.004058361053466797,
+        "mean_abs_diff": 0.0006940420935177724,
+        "cosine_sim": 0.9999985855368332
+      },
+      "layer23_vs_hf_f32": {
+        "max_abs_diff": 0.057384490966796875,
+        "mean_abs_diff": 0.006013409602118567,
+        "cosine_sim": 0.9999931153240129
+      },
+      "final_norm_vs_hf_f32": {
+        "max_abs_diff": 0.359619140625,
+        "mean_abs_diff": 0.02089710379949717,
+        "cosine_sim": 0.999994582737675
+      },
+      "logits_vs_hf_f32": {
+        "max_abs_diff": 0.05028820037841797,
+        "mean_abs_diff": 0.008543346826941533,
+        "cosine_sim": 0.99999627172278
+      }
+    }
+  },
+  "greedy_generation": [
+    {
+      "name": "short_capital",
+      "prompt_token_count": 5,
+      "hf_f32_generated_tokens": [
+        12095,
+        13,
+        1084,
+        374,
+        279,
+        7772,
+        3283,
+        304,
+        4505,
+        323,
+        279,
+        4843
+      ],
+      "hf_f32_decoded_text": " Paris. It is the largest city in Europe and the third",
+      "hf_f32_min_logit_margin": 0.0435,
+      "backends": {
+        "cpu-f32": {
+          "exact_token_match": true,
+          "first_diff_step": null,
+          "generated_tokens": [
+            12095,
+            13,
+            1084,
+            374,
+            279,
+            7772,
+            3283,
+            304,
+            4505,
+            323,
+            279,
+            4843
+          ],
+          "decoded_text": " Paris. It is the largest city in Europe and the third",
+          "stop_reason": "MaxTokens",
+          "prefill_ms": 980.848,
+          "ttft_ms": 981.067,
+          "tpot_ms": 242.25,
+          "decode_tokens_per_sec": 4.13,
+          "weight_vram_bytes": null,
+          "kv_cache_bytes": 12582912
+        },
+        "cuda-f32": {
+          "exact_token_match": true,
+          "first_diff_step": null,
+          "generated_tokens": [
+            12095,
+            13,
+            1084,
+            374,
+            279,
+            7772,
+            3283,
+            304,
+            4505,
+            323,
+            279,
+            4843
+          ],
+          "decoded_text": " Paris. It is the largest city in Europe and the third",
+          "stop_reason": "MaxTokens",
+          "prefill_ms": 75.159,
+          "ttft_ms": 75.284,
+          "tpot_ms": 12.302,
+          "decode_tokens_per_sec": 81.29,
+          "weight_vram_bytes": 1976131072,
+          "kv_cache_bytes": 12582912
+        },
+        "cuda-bf16": {
+          "exact_token_match": false,
+          "first_diff_step": 11,
+          "generated_tokens": [
+            12095,
+            13,
+            1084,
+            374,
+            279,
+            7772,
+            3283,
+            304,
+            4505,
+            323,
+            279,
+            2086
+          ],
+          "decoded_text": " Paris. It is the largest city in Europe and the second",
+          "stop_reason": "MaxTokens",
+          "prefill_ms": 105.045,
+          "ttft_ms": 105.17,
+          "tpot_ms": 10.515,
+          "decode_tokens_per_sec": 95.1,
+          "weight_vram_bytes": 988065536,
+          "kv_cache_bytes": 6291456
+        },
+        "cuda-f16": {
+          "exact_token_match": true,
+          "first_diff_step": null,
+          "generated_tokens": [
+            12095,
+            13,
+            1084,
+            374,
+            279,
+            7772,
+            3283,
+            304,
+            4505,
+            323,
+            279,
+            4843
+          ],
+          "decoded_text": " Paris. It is the largest city in Europe and the third",
+          "stop_reason": "MaxTokens",
+          "prefill_ms": 114.916,
+          "ttft_ms": 115.104,
+          "tpot_ms": 12.565,
+          "decode_tokens_per_sec": 79.58,
+          "weight_vram_bytes": 988065536,
+          "kv_cache_bytes": 6291456
+        }
+      }
+    },
+    {
+      "name": "medium_cuda",
+      "prompt_token_count": 30,
+      "hf_f32_generated_tokens": [
+        311,
+        7283,
+        10535,
+        1948,
+        14564,
+        2878,
+        279,
+        1852,
+        46320,
+        13,
+        4354,
+        11,
+        279,
+        6094,
+        4938,
+        374
+      ],
+      "hf_f32_decoded_text": " to enable communication between threads within the same warp. However, the shared memory is",
+      "hf_f32_min_logit_margin": 0.1453,
+      "backends": {
+        "cuda-f32": {
+          "exact_token_match": true,
+          "first_diff_step": null,
+          "generated_tokens": [
+            311,
+            7283,
+            10535,
+            1948,
+            14564,
+            2878,
+            279,
+            1852,
+            46320,
+            13,
+            4354,
+            11,
+            279,
+            6094,
+            4938,
+            374
+          ],
+          "decoded_text": " to enable communication between threads within the same warp. However, the shared memory is",
+          "stop_reason": "MaxTokens",
+          "prefill_ms": 108.219,
+          "ttft_ms": 108.439,
+          "tpot_ms": 11.633,
+          "decode_tokens_per_sec": 85.96,
+          "weight_vram_bytes": 1976131072,
+          "kv_cache_bytes": 12582912
+        },
+        "cuda-bf16": {
+          "exact_token_match": true,
+          "first_diff_step": null,
+          "generated_tokens": [
+            311,
+            7283,
+            10535,
+            1948,
+            14564,
+            2878,
+            279,
+            1852,
+            46320,
+            13,
+            4354,
+            11,
+            279,
+            6094,
+            4938,
+            374
+          ],
+          "decoded_text": " to enable communication between threads within the same warp. However, the shared memory is",
+          "stop_reason": "MaxTokens",
+          "prefill_ms": 144.929,
+          "ttft_ms": 145.103,
+          "tpot_ms": 9.328,
+          "decode_tokens_per_sec": 107.2,
+          "weight_vram_bytes": 988065536,
+          "kv_cache_bytes": 6291456
+        },
+        "cuda-f16": {
+          "exact_token_match": true,
+          "first_diff_step": null,
+          "generated_tokens": [
+            311,
+            7283,
+            10535,
+            1948,
+            14564,
+            2878,
+            279,
+            1852,
+            46320,
+            13,
+            4354,
+            11,
+            279,
+            6094,
+            4938,
+            374
+          ],
+          "decoded_text": " to enable communication between threads within the same warp. However, the shared memory is",
+          "stop_reason": "MaxTokens",
+          "prefill_ms": 111.932,
+          "ttft_ms": 112.086,
+          "tpot_ms": 10.893,
+          "decode_tokens_per_sec": 91.8,
+          "weight_vram_bytes": 988065536,
+          "kv_cache_bytes": 6291456
+        }
+      }
+    },
+    {
+      "name": "chat_math",
+      "prompt_token_count": 27,
+      "hf_f32_generated_tokens": [
+        17,
+        488,
+        220,
+        17,
+        16819,
+        220,
+        19,
+        13,
+        151645
+      ],
+      "hf_f32_decoded_text": "2 + 2 equals 4.",
+      "hf_f32_min_logit_margin": 1.1537,
+      "backends": {
+        "cuda-f32": {
+          "exact_token_match": true,
+          "first_diff_step": null,
+          "generated_tokens": [
+            17,
+            488,
+            220,
+            17,
+            16819,
+            220,
+            19,
+            13,
+            151645
+          ],
+          "decoded_text": "2 + 2 equals 4.",
+          "stop_reason": "EosToken(151645)",
+          "prefill_ms": 82.299,
+          "ttft_ms": 82.414,
+          "tpot_ms": 11.794,
+          "decode_tokens_per_sec": 84.79,
+          "weight_vram_bytes": 1976131072,
+          "kv_cache_bytes": 12582912
+        },
+        "cuda-bf16": {
+          "exact_token_match": true,
+          "first_diff_step": null,
+          "generated_tokens": [
+            17,
+            488,
+            220,
+            17,
+            16819,
+            220,
+            19,
+            13,
+            151645
+          ],
+          "decoded_text": "2 + 2 equals 4.",
+          "stop_reason": "EosToken(151645)",
+          "prefill_ms": 129.632,
+          "ttft_ms": 129.823,
+          "tpot_ms": 10.413,
+          "decode_tokens_per_sec": 96.03,
+          "weight_vram_bytes": 988065536,
+          "kv_cache_bytes": 6291456
+        },
+        "cuda-f16": {
+          "exact_token_match": true,
+          "first_diff_step": null,
+          "generated_tokens": [
+            17,
+            488,
+            220,
+            17,
+            16819,
+            220,
+            19,
+            13,
+            151645
+          ],
+          "decoded_text": "2 + 2 equals 4.",
+          "stop_reason": "EosToken(151645)",
+          "prefill_ms": 118.779,
+          "ttft_ms": 118.988,
+          "tpot_ms": 11.198,
+          "decode_tokens_per_sec": 89.3,
+          "weight_vram_bytes": 988065536,
+          "kv_cache_bytes": 6291456
+        }
+      }
+    }
+  ]
+}
