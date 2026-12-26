@@ -1,0 +1,21 @@
+[package]
+name = "ferrum-cutile-exp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "FERRUM Phase P09 isolated experiment workspace for NVIDIA cuTile Rust (pinned commit with Windows MSVC enum fix)"
+
+[workspace]
+
+[dependencies]
+# Pinned to NVIDIA/cuda-rust commit `92b68869333f8dc16146657942d95db292932b78` (2026-12-24, Apache-2.0).
+# Why git rev instead of crates.io `0.5.1`: published `cuda-bindings 0.5.1` lacks the
+# Windows MSVC signed-vs-unsigned C enum alignment patch, causing 15 E0308 `expected u32, found i32`
+# errors in `cuda-core 0.5.1` on `x86_64-pc-windows-msvc`. Commit `92b6886933` includes the fix.
+cutile = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "92b68869333f8dc16146657942d95db292932b78" }
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "92b68869333f8dc16146657942d95db292932b78" }
+cuda-async = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "92b68869333f8dc16146657942d95db292932b78" }
+cuda-bindings = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "92b68869333f8dc16146657942d95db292932b78" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
