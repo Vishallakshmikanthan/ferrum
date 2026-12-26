@@ -1,0 +1,36 @@
+# Rust build outputs (keep Cargo.lock tracked for reproducible builds)
+/target/
+**/*.rs.bk
+
+# Model weights, caches, and private runtime data (never commit)
+/models/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+*.onnx
+
+# Secrets and local environment overrides
+.env
+.env.*
+!.env.example
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Profiler traces and temporary captures
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+*.qdrep
+
+# IDE and OS metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
