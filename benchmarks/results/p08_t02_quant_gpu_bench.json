@@ -1,0 +1,241 @@
+{
+  "phase": "P08-T02",
+  "backend_status": "CUDA_VERIFIED",
+  "device_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+  "linear_kernel_compare": [
+    {
+      "shape": "1x896x4864",
+      "bf16_cublas_p50_ms": 0.03267199918627739,
+      "unfused_w4_deq_cublas_p50_ms": 0.053408000618219376,
+      "fused_w8a16_p50_ms": 0.018912000581622124,
+      "fused_w4a16_g128_p50_ms": 0.01648000068962574,
+      "w8_vs_bf16_speedup_x": 1.7275802760934054,
+      "w4_vs_bf16_speedup_x": 1.9825241395071427,
+      "w4_vs_unfused_speedup_x": 3.2407766009281804
+    },
+    {
+      "shape": "8x896x4864",
+      "bf16_cublas_p50_ms": 0.015936000272631645,
+      "unfused_w4_deq_cublas_p50_ms": 0.05056000128388405,
+      "fused_w8a16_p50_ms": 0.03577600046992302,
+      "fused_w4a16_g128_p50_ms": 0.05411199852824211,
+      "w8_vs_bf16_speedup_x": 0.44543828441720545,
+      "w4_vs_bf16_speedup_x": 0.2945003087312389,
+      "w4_vs_unfused_speedup_x": 0.9343584169691274
+    },
+    {
+      "shape": "16x896x4864",
+      "bf16_cublas_p50_ms": 0.016256000846624374,
+      "unfused_w4_deq_cublas_p50_ms": 0.04867200180888176,
+      "fused_w8a16_p50_ms": 0.06601600348949432,
+      "fused_w4a16_g128_p50_ms": 0.10044799745082855,
+      "w8_vs_bf16_speedup_x": 0.2462433347576293,
+      "w4_vs_bf16_speedup_x": 0.16183499182830435,
+      "w4_vs_unfused_speedup_x": 0.4845492498016971
+    },
+    {
+      "shape": "128x896x4864",
+      "bf16_cublas_p50_ms": 0.03545600175857544,
+      "unfused_w4_deq_cublas_p50_ms": 0.06892800331115723,
+      "fused_w8a16_p50_ms": 0.47257599234580994,
+      "fused_w4a16_g128_p50_ms": 0.7393280267715454,
+      "w8_vs_bf16_speedup_x": 0.0750270905269143,
+      "w4_vs_bf16_speedup_x": 0.04795706435396835,
+      "w4_vs_unfused_speedup_x": 0.09323061052094565
+    },
+    {
+      "shape": "1x896x151936",
+      "bf16_cublas_p50_ms": 0.732479989528656,
+      "unfused_w4_deq_cublas_p50_ms": 2.013279914855957,
+      "fused_w8a16_p50_ms": 0.4010559916496277,
+      "fused_w4a16_g128_p50_ms": 0.3359679877758026,
+      "w8_vs_bf16_speedup_x": 1.8263783730441518,
+      "w4_vs_bf16_speedup_x": 2.1802076869819302,
+      "w4_vs_unfused_speedup_x": 5.992475438461876
+    }
+  ],
+  "blackwell_low_precision_probes": [
+    {
+      "format": "fp8_e4m3_tensor_core",
+      "shape": "16x896x4864",
+      "supported": true,
+      "heuristic_algos_found": 8,
+      "status_note": "VERIFIED_NATIVE_SM120_FP8_TENSOR_CORE",
+      "max_abs_err": 0.0,
+      "p50_ms": 0.016896000131964684,
+      "achieved_tflops": 8.254060541593011
+    },
+    {
+      "format": "nvfp4_e2m1_vec16_ue4m3",
+      "shape": "16x896x4864",
+      "supported": true,
+      "heuristic_algos_found": 8,
+      "status_note": "VERIFIED_NATIVE_SM120_NVFP4_TENSOR_CORE",
+      "max_abs_err": 0.0,
+      "p50_ms": 0.012896000407636166,
+      "achieved_tflops": 10.814252759903805
+    },
+    {
+      "format": "fp8_e4m3_tensor_core",
+      "shape": "128x896x4864",
+      "supported": true,
+      "heuristic_algos_found": 8,
+      "status_note": "VERIFIED_NATIVE_SM120_FP8_TENSOR_CORE",
+      "max_abs_err": 0.0,
+      "p50_ms": 0.016831999644637108,
+      "achieved_tflops": 66.28356033476221
+    },
+    {
+      "format": "nvfp4_e2m1_vec16_ue4m3",
+      "shape": "128x896x4864",
+      "supported": true,
+      "heuristic_algos_found": 8,
+      "status_note": "VERIFIED_NATIVE_SM120_NVFP4_TENSOR_CORE",
+      "max_abs_err": 0.0,
+      "p50_ms": 0.016607999801635742,
+      "achieved_tflops": 67.17755764243896
+    },
+    {
+      "format": "fp8_e4m3_tensor_core",
+      "shape": "1024x1024x1024",
+      "supported": true,
+      "heuristic_algos_found": 8,
+      "status_note": "VERIFIED_NATIVE_SM120_FP8_TENSOR_CORE",
+      "max_abs_err": 0.0,
+      "p50_ms": 0.02271999977529049,
+      "achieved_tflops": 94.51952769539776
+    },
+    {
+      "format": "nvfp4_e2m1_vec16_ue4m3",
+      "shape": "1024x1024x1024",
+      "supported": true,
+      "heuristic_algos_found": 8,
+      "status_note": "VERIFIED_NATIVE_SM120_NVFP4_TENSOR_CORE",
+      "max_abs_err": 0.0,
+      "p50_ms": 0.01664000004529953,
+      "achieved_tflops": 129.05550734097633
+    }
+  ],
+  "e2e_decode_compare": [
+    {
+      "label": "bf16_p07_graph",
+      "batch_b": 1,
+      "ctx_len": 128,
+      "vram_weight_mib": 942.292724609375,
+      "p50_ms": 4.006799999999999,
+      "tok_per_sec": 249.57572127383452,
+      "speedup_vs_bf16_x": 1.0,
+      "graph_nodes": 340
+    },
+    {
+      "label": "bf16_p07_graph",
+      "batch_b": 8,
+      "ctx_len": 128,
+      "vram_weight_mib": 942.292724609375,
+      "p50_ms": 6.8202,
+      "tok_per_sec": 1172.9861294390194,
+      "speedup_vs_bf16_x": 1.0,
+      "graph_nodes": 388
+    },
+    {
+      "label": "w8a16_lm_bf16_graph",
+      "batch_b": 1,
+      "ctx_len": 128,
+      "vram_weight_mib": 602.202880859375,
+      "p50_ms": 3.3264,
+      "tok_per_sec": 300.6253006253006,
+      "speedup_vs_bf16_x": 1.2045454545454544,
+      "graph_nodes": 340
+    },
+    {
+      "label": "w8a16_lm_bf16_graph",
+      "batch_b": 8,
+      "ctx_len": 128,
+      "vram_weight_mib": 602.202880859375,
+      "p50_ms": 6.5146,
+      "tok_per_sec": 1228.0109292972709,
+      "speedup_vs_bf16_x": 1.0469100174991557,
+      "graph_nodes": 316
+    },
+    {
+      "label": "w8a16_lm_w8_graph",
+      "batch_b": 1,
+      "ctx_len": 128,
+      "vram_weight_mib": 732.610595703125,
+      "p50_ms": 2.9087,
+      "tok_per_sec": 343.7961976140544,
+      "speedup_vs_bf16_x": 1.3775226045999929,
+      "graph_nodes": 340
+    },
+    {
+      "label": "w8a16_lm_w8_graph",
+      "batch_b": 8,
+      "ctx_len": 128,
+      "vram_weight_mib": 732.610595703125,
+      "p50_ms": 6.7074,
+      "tok_per_sec": 1192.7125264633091,
+      "speedup_vs_bf16_x": 1.0168172466231327,
+      "graph_nodes": 316
+    },
+    {
+      "label": "w4a16_g128_lm_bf16_graph",
+      "batch_b": 1,
+      "ctx_len": 128,
+      "vram_weight_mib": 435.749755859375,
+      "p50_ms": 3.0162,
+      "tok_per_sec": 331.5430011272462,
+      "speedup_vs_bf16_x": 1.32842649691665,
+      "graph_nodes": 340
+    },
+    {
+      "label": "w4a16_g128_lm_bf16_graph",
+      "batch_b": 8,
+      "ctx_len": 128,
+      "vram_weight_mib": 435.749755859375,
+      "p50_ms": 8.3344,
+      "tok_per_sec": 959.877135726627,
+      "speedup_vs_bf16_x": 0.8183192551353426,
+      "graph_nodes": 316
+    },
+    {
+      "label": "w4a16_g128_lm_w4_graph",
+      "batch_b": 1,
+      "ctx_len": 128,
+      "vram_weight_mib": 502.6923828125,
+      "p50_ms": 2.3625,
+      "tok_per_sec": 423.2804232804233,
+      "speedup_vs_bf16_x": 1.6959999999999997,
+      "graph_nodes": 340
+    },
+    {
+      "label": "w4a16_g128_lm_w4_graph",
+      "batch_b": 8,
+      "ctx_len": 128,
+      "vram_weight_mib": 502.6923828125,
+      "p50_ms": 9.0959,
+      "tok_per_sec": 879.517145087347,
+      "speedup_vs_bf16_x": 0.7498103541155905,
+      "graph_nodes": 316
+    },
+    {
+      "label": "w4a16_g64_lm_bf16_graph",
+      "batch_b": 1,
+      "ctx_len": 128,
+      "vram_weight_mib": 441.081787109375,
+      "p50_ms": 2.9497,
+      "tok_per_sec": 339.01752720615656,
+      "speedup_vs_bf16_x": 1.3583754280096278,
+      "graph_nodes": 340
+    },
+    {
+      "label": "w4a16_g64_lm_bf16_graph",
+      "batch_b": 8,
+      "ctx_len": 128,
+      "vram_weight_mib": 441.081787109375,
+      "p50_ms": 8.8302,
+      "tok_per_sec": 905.981744467849,
+      "speedup_vs_bf16_x": 0.7723720867024529,
+      "graph_nodes": 316
+    }
+  ]
+}

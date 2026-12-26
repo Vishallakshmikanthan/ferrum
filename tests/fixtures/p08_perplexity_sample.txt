@@ -1,0 +1,7 @@
+License: MIT OR Apache-2.0 (authored for FERRUM Phase P08 perplexity evaluation; original fixed technical benchmark fixture).
+
+Modern large language model inference runtimes separate control-plane safety from data-plane arithmetic. On a single GPU, autoregressive decoding is bounded by memory bandwidth rather than floating-point compute because each generated token must read hundreds of megabytes of transformer projection weights while producing only a single hidden vector per active sequence.
+
+Weight-only quantization reduces this memory bottleneck by storing linear projection matrices as compact eight-bit or four-bit integers paired with floating-point scale factors. Per-row symmetric eight-bit quantization preserves nearly full floating-point accuracy while cutting linear weight storage in half. Groupwise four-bit quantization partitions each projection row into contiguous groups of sixty-four or one hundred twenty-eight weights so that occasional large outlier parameters only stretch a local scale factor instead of degrading an entire channel.
+
+Paged key-value caches eliminate external fragmentation by dividing attention history into fixed-size physical blocks mapped through logical block tables. Combined with iteration-level continuous batching, chunked prefill, and CUDA Graphs that collapse hundreds of per-layer kernel launches into a single replay call, a compact runtime can sustain high throughput and low tail latency while respecting strict hardware memory budgets.

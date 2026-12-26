@@ -1,0 +1,233 @@
+{
+  "phase": "P08-T01",
+  "model_dir": "models/qwen2.5-0.5b-instruct",
+  "fixture_path": "tests/fixtures/p08_perplexity_sample.txt",
+  "fixture_tokens": 252,
+  "cpu_matmul_bench": [
+    {
+      "label": "cpu_fp32_linear",
+      "shape": "1x896x4864",
+      "iters": 15,
+      "p50_ms": 2.7026,
+      "storage_bytes": 17432576,
+      "compression_vs_bf16": 0.5,
+      "weight_rmse": 0.0,
+      "weight_cosine": 1.0
+    },
+    {
+      "label": "cpu_w8_per_row_linear",
+      "shape": "1x896x4864",
+      "iters": 15,
+      "p50_ms": 1.9222,
+      "storage_bytes": 4367872,
+      "compression_vs_bf16": 1.9955456570155903,
+      "weight_rmse": 0.00019509695782515005,
+      "weight_cosine": 0.9999641751006932
+    },
+    {
+      "label": "cpu_w4_g128_linear",
+      "shape": "1x896x4864",
+      "iters": 15,
+      "p50_ms": 1.6703,
+      "storage_bytes": 2247168,
+      "compression_vs_bf16": 3.878787878787879,
+      "weight_rmse": 0.002823434878489746,
+      "weight_cosine": 0.9925933715008084
+    },
+    {
+      "label": "cpu_w4_g64_linear",
+      "shape": "1x896x4864",
+      "iters": 15,
+      "p50_ms": 1.5392,
+      "storage_bytes": 2315264,
+      "compression_vs_bf16": 3.764705882352941,
+      "weight_rmse": 0.00255825646738996,
+      "weight_cosine": 0.9939082376285674
+    }
+  ],
+  "variants": [
+    {
+      "label": "bf16_baseline",
+      "quantize_lm_head": false,
+      "eval_backend": "cuda_bf16",
+      "memory": null,
+      "perplexity": {
+        "num_tokens": 252,
+        "num_predicted_tokens": 251,
+        "mean_nll": 4.647654019151367,
+        "perplexity": 104.33991877730153
+      },
+      "perplexity_delta_vs_bf16": 0.0,
+      "eval_ms": 193.7209,
+      "cpu_direct_vs_gpu_deq_max_diff_first_token": null
+    },
+    {
+      "label": "w8_per_row_lm_fp16",
+      "quantize_lm_head": false,
+      "eval_backend": "cuda_f32_dequant_verified_vs_cpu",
+      "memory": {
+        "scheme_label": "w8_per_row",
+        "quantize_lm_head": false,
+        "bf16_total_bytes": 988065536,
+        "bf16_linear_bytes": 715653120,
+        "quantized_linear_bytes_fp16_scales": 358434816,
+        "quantized_total_bytes_gpu_est": 630847232,
+        "quantized_total_bytes_cpu": 903867904,
+        "linear_compression_vs_bf16": 1.9966060439842988,
+        "total_compression_vs_bf16": 1.5662516785046303,
+        "mean_weight_rmse": 0.00020916107424653923,
+        "max_weight_abs_err": 0.0066283215,
+        "min_weight_cosine": 0.9998895593160904
+      },
+      "perplexity": {
+        "num_tokens": 252,
+        "num_predicted_tokens": 251,
+        "mean_nll": 4.639696492190641,
+        "perplexity": 103.51292583378891
+      },
+      "perplexity_delta_vs_bf16": -0.8269929435126215,
+      "eval_ms": 177.4793,
+      "cpu_direct_vs_gpu_deq_max_diff_first_token": 0.0005464554
+    },
+    {
+      "label": "w8_per_row_lm_int8",
+      "quantize_lm_head": true,
+      "eval_backend": "cuda_f32_dequant_verified_vs_cpu",
+      "memory": {
+        "scheme_label": "w8_per_row",
+        "quantize_lm_head": true,
+        "bf16_total_bytes": 988065536,
+        "bf16_linear_bytes": 715653120,
+        "quantized_linear_bytes_fp16_scales": 358434816,
+        "quantized_total_bytes_gpu_est": 767285760,
+        "quantized_total_bytes_cpu": 1040610304,
+        "linear_compression_vs_bf16": 1.9966060439842988,
+        "total_compression_vs_bf16": 1.2877412660440877,
+        "mean_weight_rmse": 0.0002087362886579906,
+        "max_weight_abs_err": 0.0066283215,
+        "min_weight_cosine": 0.9998895593160904
+      },
+      "perplexity": {
+        "num_tokens": 252,
+        "num_predicted_tokens": 251,
+        "mean_nll": 4.645760360790432,
+        "perplexity": 104.14252157814587
+      },
+      "perplexity_delta_vs_bf16": -0.19739719915565956,
+      "eval_ms": 172.1191,
+      "cpu_direct_vs_gpu_deq_max_diff_first_token": 0.00054717064
+    },
+    {
+      "label": "w4_g128_lm_fp16",
+      "quantize_lm_head": false,
+      "eval_backend": "cuda_f32_dequant_verified_vs_cpu",
+      "memory": {
+        "scheme_label": "w4_g128",
+        "quantize_lm_head": false,
+        "bf16_total_bytes": 988065536,
+        "bf16_linear_bytes": 715653120,
+        "quantized_linear_bytes_fp16_scales": 184504320,
+        "quantized_total_bytes_gpu_est": 456916736,
+        "quantized_total_bytes_cpu": 734920192,
+        "linear_compression_vs_bf16": 3.878787878787879,
+        "total_compression_vs_bf16": 2.1624630006986654,
+        "mean_weight_rmse": 0.00279591668908952,
+        "max_weight_abs_err": 0.12011719,
+        "min_weight_cosine": 0.9806435672111735
+      },
+      "perplexity": {
+        "num_tokens": 252,
+        "num_predicted_tokens": 251,
+        "mean_nll": 4.963227653075602,
+        "perplexity": 143.05478275349688
+      },
+      "perplexity_delta_vs_bf16": 38.714863976195346,
+      "eval_ms": 162.74069999999998,
+      "cpu_direct_vs_gpu_deq_max_diff_first_token": 0.000102996826
+    },
+    {
+      "label": "w4_g128_lm_int4",
+      "quantize_lm_head": true,
+      "eval_backend": "cuda_f32_dequant_verified_vs_cpu",
+      "memory": {
+        "scheme_label": "w4_g128",
+        "quantize_lm_head": true,
+        "bf16_total_bytes": 988065536,
+        "bf16_linear_bytes": 715653120,
+        "quantized_linear_bytes_fp16_scales": 184504320,
+        "quantized_total_bytes_gpu_est": 527111168,
+        "quantized_total_bytes_cpu": 807241728,
+        "linear_compression_vs_bf16": 3.878787878787879,
+        "total_compression_vs_bf16": 1.8744917504764385,
+        "mean_weight_rmse": 0.002790692402959755,
+        "max_weight_abs_err": 0.12011719,
+        "min_weight_cosine": 0.9806435672111735
+      },
+      "perplexity": {
+        "num_tokens": 252,
+        "num_predicted_tokens": 251,
+        "mean_nll": 5.098249661587184,
+        "perplexity": 163.73506456417377
+      },
+      "perplexity_delta_vs_bf16": 59.395145786872234,
+      "eval_ms": 152.277,
+      "cpu_direct_vs_gpu_deq_max_diff_first_token": 0.000108242035
+    },
+    {
+      "label": "w4_g64_lm_fp16",
+      "quantize_lm_head": false,
+      "eval_backend": "cuda_f32_dequant_verified_vs_cpu",
+      "memory": {
+        "scheme_label": "w4_g64",
+        "quantize_lm_head": false,
+        "bf16_total_bytes": 988065536,
+        "bf16_linear_bytes": 715653120,
+        "quantized_linear_bytes_fp16_scales": 190095360,
+        "quantized_total_bytes_gpu_est": 462507776,
+        "quantized_total_bytes_cpu": 746102272,
+        "linear_compression_vs_bf16": 3.764705882352941,
+        "total_compression_vs_bf16": 2.136321997751666,
+        "mean_weight_rmse": 0.002492157526949606,
+        "max_weight_abs_err": 0.12011719,
+        "min_weight_cosine": 0.9851606157008351
+      },
+      "perplexity": {
+        "num_tokens": 252,
+        "num_predicted_tokens": 251,
+        "mean_nll": 4.877435679805764,
+        "perplexity": 131.29355313093464
+      },
+      "perplexity_delta_vs_bf16": 26.953634353633106,
+      "eval_ms": 149.6448,
+      "cpu_direct_vs_gpu_deq_max_diff_first_token": 0.0000333786
+    },
+    {
+      "label": "w4_g64_lm_int4",
+      "quantize_lm_head": true,
+      "eval_backend": "cuda_f32_dequant_verified_vs_cpu",
+      "memory": {
+        "scheme_label": "w4_g64",
+        "quantize_lm_head": true,
+        "bf16_total_bytes": 988065536,
+        "bf16_linear_bytes": 715653120,
+        "quantized_linear_bytes_fp16_scales": 190095360,
+        "quantized_total_bytes_gpu_est": 534829312,
+        "quantized_total_bytes_cpu": 822678016,
+        "linear_compression_vs_bf16": 3.764705882352941,
+        "total_compression_vs_bf16": 1.8474408822229997,
+        "mean_weight_rmse": 0.002487588497166403,
+        "max_weight_abs_err": 0.12011719,
+        "min_weight_cosine": 0.9851606157008351
+      },
+      "perplexity": {
+        "num_tokens": 252,
+        "num_predicted_tokens": 251,
+        "mean_nll": 4.986585879880379,
+        "perplexity": 146.43562028355007
+      },
+      "perplexity_delta_vs_bf16": 42.09570150624853,
+      "eval_ms": 149.0702,
+      "cpu_direct_vs_gpu_deq_max_diff_first_token": 0.000034332275
+    }
+  ]
+}
