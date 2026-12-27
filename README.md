@@ -7,7 +7,7 @@
 **A research-grade local LLM inference runtime built from first principles in Rust and CUDA C++.**
 
 [![Release](https://img.shields.io/badge/release-v0.1.0-C34B27?style=flat-square)](https://github.com/Vishallakshmikanthan/ferrum/releases/tag/v0.1.0)
-[![Launch Site](https://img.shields.io/badge/launch%20site-docs%2Findex.html-D6E84B?style=flat-square&labelColor=20211F)](docs/index.html)
+[![Launch Site](https://img.shields.io/badge/launch%20site-live-D6E84B?style=flat-square&labelColor=20211F)](https://vishallakshmikanthan.github.io/ferrum/)
 [![Rust](https://img.shields.io/badge/Rust-1.101.0-20211F?style=flat-square&logo=rust&logoColor=EDEAE2)](rust-toolchain.toml)
 [![CUDA](https://img.shields.io/badge/CUDA-13.5%20%7C%20sm__120-76B900?style=flat-square&logo=nvidia&logoColor=white)](benchmarks/REPORT.md)
 [![Tests](https://img.shields.io/badge/tests-243%20passed%20%7C%200%20sanitizer%20findings-D6E84B?style=flat-square&labelColor=20211F)](docs/STATUS.md)
@@ -16,7 +16,7 @@
 *Intelligence. Forged in Rust.*  
 **Zero Python in the execution path · `#![forbid(unsafe_code)]` across 8/9 Rust crates · Custom `sm_120` CUDA kernels · OpenAI-compatible local SSE API**
 
-[Launch Website](docs/index.html) · [v0.1.0 Release](https://github.com/Vishallakshmikanthan/ferrum/releases/tag/v0.1.0) · [Watch Launch Film](#-launch-film) · [Core Features](#-core-features-explained) · [Benchmarks](#-measured-benchmarks--honest-negatives) · [Setup Plan](#-step-by-step-setup-plan) · [Architecture](#-architecture--crate-map)
+[Launch Website](https://vishallakshmikanthan.github.io/ferrum/) · [v0.1.0 Release](https://github.com/Vishallakshmikanthan/ferrum/releases/tag/v0.1.0) · [Watch Launch Film](#-launch-film) · [Core Features](#-core-features-explained) · [Benchmarks](#-measured-benchmarks--honest-negatives) · [Setup Plan](#-step-by-step-setup-plan) · [Architecture](#-architecture--crate-map)
 
 </div>
 
@@ -40,7 +40,7 @@ FERRUM ships with its own original Swiss-industrial motion launch film built pro
 
 | Deliverable | Format | Duration | Where to Find / Render |
 | :--- | :--- | :---: | :--- |
-| **Interactive Launch Website** | Single-file HTML (`docs/index.html`, zero build step) | Interactive | [`docs/index.html`](docs/index.html) (animated setup walkthrough, clickable CUDA Graphs toggle, Paged KV simulator & GitHub/v0.1.0 release hub) |
+| **Interactive Launch Website** | Live GitHub Pages + standalone single-file HTML (`372 KB`, zero external assets) | Interactive | [vishallakshmikanthan.github.io/ferrum](https://vishallakshmikanthan.github.io/ferrum/) · [`docs/index.html`](docs/index.html) |
 | **GitHub Release (`v0.1.0`)** | Official release notes, Windows `sm_120` CUDA binary, film & CSV | `v0.1.0` | [github.com/Vishallakshmikanthan/ferrum/releases/tag/v0.1.0](https://github.com/Vishallakshmikanthan/ferrum/releases/tag/v0.1.0) |
 | **Web Launch Film (Tracked)** | `1280×720` · `30 FPS` · `H.264` + `AAC` | `42.0s` | [`docs/media/ferrum-launch-film.mp4`](docs/media/ferrum-launch-film.mp4) |
 | **4K Master Launch Film** | `3840×2160` · `60 FPS` · `H.264` + `AAC 256k` | `42.0s` | `cd launch-video && npm run render:4k` |
