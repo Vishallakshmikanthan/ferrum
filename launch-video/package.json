@@ -1,0 +1,43 @@
+{
+  "name": "ferrum-launch-video",
+  "version": "0.1.0",
+  "private": true,
+  "description": "FERRUM cinematic product launch film — Remotion + React Three Fiber + GLSL + procedural audio",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "audio:build": "python scripts/generate_audio.py",
+    "render:styleframes": "node scripts/render_styleframes.mjs",
+    "render:stills": "node scripts/render_stills.mjs",
+    "render:thumbnail": "remotion still src/index.ts FerrumThumbnail out/ferrum-thumbnail-4k.png --gl=angle",
+    "render:preview": "remotion render src/index.ts FerrumMainLaunch out/ferrum-launch-1080p-preview.mp4 --scale=0.5 --codec=h264 --crf=18 --pixel-format=yuv420p --audio-bitrate=256k --concurrency=4 --gl=angle",
+    "render:4k": "remotion render src/index.ts FerrumMainLaunch out/ferrum-launch-4k-master.mp4 --codec=h264 --crf=16 --pixel-format=yuv420p --audio-bitrate=256k --concurrency=2 --gl=angle",
+    "render:linkedin": "remotion render src/index.ts FerrumLinkedInCut out/ferrum-linkedin-cut-1080p.mp4 --codec=h264 --crf=17 --pixel-format=yuv420p --audio-bitrate=256k --concurrency=4 --gl=angle",
+    "render:vertical": "remotion render src/index.ts FerrumVerticalCut out/ferrum-vertical-cut-9x16.mp4 --codec=h264 --crf=17 --pixel-format=yuv420p --audio-bitrate=256k --concurrency=4 --gl=angle",
+    "render:wordmark": "remotion render src/index.ts FerrumWordmark out/ferrum-wordmark-4k.mp4 --codec=h264 --crf=16 --pixel-format=yuv420p --audio-bitrate=256k --concurrency=2 --gl=angle",
+    "verify:renders": "python scripts/verify_renders.py"
+  },
+  "dependencies": {
+    "@fontsource/instrument-serif": "^6.0.0",
+    "@fontsource/inter": "5.1.0",
+    "@fontsource/jetbrains-mono": "5.1.0",
+    "@fontsource/manrope": "^6.0.0",
+    "@fontsource/space-grotesk": "5.1.0",
+    "@react-three/drei": "9.117.3",
+    "@react-three/fiber": "8.17.10",
+    "@remotion/cli": "4.0.551",
+    "@remotion/media-utils": "4.0.551",
+    "@remotion/three": "4.0.551",
+    "@remotion/transitions": "4.0.551",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "remotion": "4.0.551",
+    "three": "0.170.0"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.12",
+    "@types/react-dom": "18.3.1",
+    "@types/three": "0.170.0",
+    "typescript": "5.7.2"
+  }
+}

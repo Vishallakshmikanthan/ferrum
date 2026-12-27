@@ -1,0 +1,7 @@
+node_modules/
+.remotion/
+out/
+public/audio/*.wav
+public/audio/narration_raw/
+__pycache__/
+*.pyc

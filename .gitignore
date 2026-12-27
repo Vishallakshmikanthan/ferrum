@@ -34,3 +34,6 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local visual reference media (never commit)
+/ref/

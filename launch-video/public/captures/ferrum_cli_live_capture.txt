@@ -1,0 +1,25 @@
+=== FERRUM Doctor Report ===
+FERRUM v0.1.0 (schema v1, build: windows/x86_64, cuda_feature=true)
+
+[Host]
+  OS        : Windows 11 (26300) (kernel 26300, x86_64)
+  CPU       : Intel(R) Core(TM) Ultra 7 255HX (physical: 20, logical: 20)
+  Host RAM  : 31.43 GiB total (33752997888 bytes)
+
+[CUDA Driver API]
+  Status    : AVAILABLE (Driver API 13.4, 1 device(s))
+  GPU 0     : NVIDIA GeForce RTX 5070 Laptop GPU | CC 12.0 (sm_120) | VRAM 7.93 GiB (8123.44 MiB) | 36 SMs | warp 32 | L2 32 MiB | WDDM/Standard
+
+=== FERRUM Model Inspection (Offline) ===
+  Directory     : models/qwen2.5-0.5b-instruct
+  Architecture  : qwen2 (24 layers, hidden=896, intermediate=4864, vocab=151936)
+  Attention     : 14 Q heads, 2 KV heads (GQA group=7, head_dim=64)
+  Norm / RoPE   : rms_norm_eps=1.0e-6, rope_theta=1000000, tied_lm_head=true
+  EOS Token IDs : [151645, 151643] (tokenizer vocab=151665)
+  Weights       : 290 tensors, 494032768 params, native dtype=bf16, 942.32 MiB (988097824 B)
+  KV Cost / Tok : 12288 B (native bf16) | 24576 B (f32)
+  LICENSE file  : present
+
+=== FERRUM Run Capture (Explain GPU programming.) ===
+GPU programming refers to the use of graphics processing units (GPUs) to perform tasks that would be computationally intensive on a CPU. GPUs are designed to handle complex mathematical operations and data processing tasks, making them ideal for tasks such as image
+[ferrum run | cuda-bf16 | prompt=34 tok | gen=48 tok | stop=MaxTokens | ttft=202.0 ms | tpot=7.10 ms (140.9 tok/s)]
