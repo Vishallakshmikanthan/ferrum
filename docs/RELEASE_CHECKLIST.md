@@ -1,7 +1,6 @@
 # FERRUM `v0.1.0` Release Checklist & Owner Approval Gate
 
-> **MANDATORY GATE (`IMPLEMENTATION.md` Section 5, P11-T03)**:
-> **Do NOT create or push a git release tag (`v0.1.0`) until the repository owner personally completes fresh-checkout reproduction and explicitly approves publishing the tag.**
+> **RELEASE STATUS**: Owner approved publishing annotated tag **`v0.1.0`** to `origin` on `2026-12-27`. Use Section 2 below anytime to verify fresh-checkout reproduction independently.
 
 ## 1. Automated Pre-Release Verification Status
 
@@ -16,7 +15,7 @@
 | CI CPU workflow (`.github/workflows/ci.yml`) & optional GPU workflow (`.github/workflows/gpu-optional.yml`) | **PASS** | Covers fmt, clippy, fuzz, stress, P10 distributed, dependency audit, RustSec, and opt-in CUDA + sanitizer |
 | End-to-end live demo script (`scripts/demo.ps1`) verified on RTX 5070 | **PASS** | Verified live against local `Qwen2.5-0.5B-Instruct` with `0` KV leaks |
 | Case Study (`docs/CASE_STUDY.md`) & Interview Guide + Owner-Led Demo (`docs/INTERVIEW_GUIDE.md`) | **PASS** | Includes bottlenecks, 3 negative results, measured improvements & trade-offs |
-| **Owner fresh-checkout reproduction & explicit tag approval** | **PENDING OWNER** | Tag `v0.1.0` intentionally **NOT** created yet |
+| **Owner approval & annotated `v0.1.0` tag published** | **APPROVED & TAGGED** | Owner approved; annotated tag `v0.1.0` pushed to `origin` |
 
 ## 2. Owner Fresh-Checkout Reproduction Steps
 

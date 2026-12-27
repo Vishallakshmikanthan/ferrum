@@ -1,5 +1,5 @@
 # P11-T03: Engineering Case Study, Interview Guide, Owner-Led Demo, and Release Tag Gate
-Status: verified (release tag withheld pending owner approval and fresh-checkout reproduction)
+Status: verified (`v0.1.0` tagged and pushed to `origin` after owner approval)
 
 ## What problem does this solve?
 
@@ -93,4 +93,4 @@ Complete your **Owner Fresh-Checkout Reproduction** from [docs/RELEASE_CHECKLIST
 ## Sources and next step
 
 - `IMPLEMENTATION.md` Section 5 (P11-T03) and Section 9
-- **Final P11 Release Gate**: STOP here for owner fresh-checkout reproduction, review, explanation in your own words, and explicit approval before creating/pushing the `v0.1.0` git tag.
+- **Final P11 Release Gate**: **APPROVED** — owner approved publishing annotated tag `v0.1.0` to `origin`. All phases P00–P11 are complete.
